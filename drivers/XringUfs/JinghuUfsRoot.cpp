@@ -737,6 +737,26 @@ public:
         }
         OSSafeReleaseNULL(ssd);
         OSSafeReleaseNULL(devChars);
+
+        /*
+         * Publish Internal + Virtual Interface protocol characteristics so macOS
+         * treats OS, SystemOS, and AppCryptex windows as internal storage.
+         * Without this, diskarbitrationd sees AppCryptex as External, unmounts it
+         * from /System/Volumes/Preboot/Cryptexes/App at pre-login, and remounts it
+         * under /Volumes/AppCryptex on login, breaking /Applications/Safari.app.
+         */
+        OSDictionary *protoChars = OSDictionary::withCapacity(2);
+        OSString *loc = OSString::withCString(kIOPropertyInternalKey);
+        OSString *bus = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+        if (protoChars && loc && bus &&
+            protoChars->setObject(kIOPropertyPhysicalInterconnectLocationKey, loc) &&
+            protoChars->setObject(kIOPropertyPhysicalInterconnectTypeKey, bus)) {
+            setProperty(kIOPropertyProtocolCharacteristicsKey, protoChars);
+        }
+        OSSafeReleaseNULL(bus);
+        OSSafeReleaseNULL(loc);
+        OSSafeReleaseNULL(protoChars);
+
         registerService();
         return true;
     }
