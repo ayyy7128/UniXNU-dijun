@@ -101,6 +101,7 @@ my %PROTECTED_ESP_BASENAMES = map { lc($_) => 1 } (
     'kernel.macho.gpuaddon',
     'kernel.macho.trustcache',
     'root-policies.bin',
+    'scratch-data.img',
     'mali_csffw.bin',
     'wifi_mt6639_patch_mcu_x12_dx3_1_hdr.bin',
     'wifi_ram_code_mt6639_x12_dx3_1.bin',
