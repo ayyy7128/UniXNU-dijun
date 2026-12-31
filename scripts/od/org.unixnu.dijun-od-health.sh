@@ -1,12 +1,20 @@
 #!/bin/sh
-# Self-healing watchdog for Xiaomi 15S Pro (dijun) macOS 27.3:
+# Self-healing watchdog & first-boot ESP staging bootstrap for Xiaomi 15S Pro (dijun) macOS 27.3:
+#   0. Runs org.unixnu.dijun-esp-bootstrap.pl on boot to import any Android/WoA-staged
+#      firmware/TA/calibration/overlay files from ESP and immediately clean them from ESP.
 #   1. Early-boot opendirectoryd SystemCache refresh wedges (UID 501 / _trustd)
 #      that stall getpwuid/getpwnam and deadlock dasd/cloudd/accountsd/akd.
 #   2. Early-boot iconservicesagent ClearCacheOperation <-> tccd.system sandbox
-#      XPC deadlock (boot+~15s) that freezes Activity Monitor, Dock, and
-#      System Settings tabs (About, Wi-Fi, Network, Control Center, etc.).
+#      XPC deadlock that freezes Activity Monitor, Dock, and System Settings tabs.
+#   3. Early-boot nehelper self-reentrancy loop that stalls App Store / nsurlsessiond.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 LOG=/var/log/dijun-od-health.log
+
+# Step 0: Run idempotent ESP staging importer & post-import ESP cleaner (2s after launch)
+if [ -x /Library/PrivilegedHelperTools/org.unixnu.dijun-esp-bootstrap.pl ]; then
+    sleep 2
+    /usr/bin/perl /Library/PrivilegedHelperTools/org.unixnu.dijun-esp-bootstrap.pl --log "$LOG" >/dev/null 2>&1 || true
+fi
 
 RESTART_WHITELIST="dasd cloudd accountsd secd akd bird apsd coreduetd duetexpertd nsurlsessiond"
 
@@ -54,17 +62,12 @@ probe_lookup_ms() {
     ' "$expr" 2>/dev/null || echo 0
 }
 
-# Detect if iconservicesagent is deadlocked in TCCAccessCheck / tccd_send_message
-# (early-boot ClearCacheOperation sandbox XPC hang). Sampling takes ~0.5s only
-# when an active user iconservicesagent exists; killing it causes launchd to
-# respawn a clean worker immediately, unblocking Activity Monitor & Settings.
 check_and_heal_iconservices() {
     reason="$1"
     for pid in $(/usr/bin/pgrep -x iconservicesagent 2>/dev/null); do
         case "$pid" in
             ''|*[!0-9]*) continue ;;
         esac
-        # Quick 1-second sample to check if ClearCacheOperation is stuck in tccd_send_message
         tmpf="/tmp/.dijun_isa_${pid}.txt"
         /usr/bin/sample "$pid" 1 50 -file "$tmpf" >/dev/null 2>&1 || true
         if [ -f "$tmpf" ]; then
@@ -78,10 +81,6 @@ check_and_heal_iconservices() {
     done
 }
 
-# Detect if nehelper is deadlocked in its macOS 27.3 beta self-reentrancy loop
-# (nehelper cache manager blocked on NELaunchServices/com.apple.neagent.lsproxy
-# while NEHelperCacheCopyAppUUIDMappingForUIDExtended re-enters nehelper), which
-# stalls jetpackassetd/App Store/nsurlsessiond with NSURLErrorDomain -1001.
 check_and_heal_nehelper() {
     reason="$1"
     for pid in $(/usr/bin/pgrep -x nehelper 2>/dev/null); do

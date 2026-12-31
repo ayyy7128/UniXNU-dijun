@@ -34,11 +34,17 @@
 
 ## 一键部署与 macOS 内 OTA 更新
 
-### 方式 A：使用「O1 多系统一键部署工具」首次安装 / 跨版本保留数据升级
-1. 前往本仓库 **[GitHub Releases](https://github.com/ayyy7128/UniXNU-dijun/releases)** 下载最新版 **`O1-macOSPack-dijun-27.3_26C5035r-vX.Y.Z.zip`**（遵循 `o1_macospack_v1` 规范）；
+### 方式 A：使用「O1 多系统一键部署工具」首次安装 / 跨版本保留数据升级（全自动零手工）
+1. 在「O1 多系统一键部署工具」中选择小米 15S Pro（`dijun`），工具会自动从本仓库 **[GitHub Releases](https://github.com/ayyy7128/UniXNU-dijun/releases)** 拉取最新版 **`O1-macOSPack-dijun-27.3_26C5035r-vX.Y.Z.zip`**（遵循 `o1_macospack_v1` 规范）；
 2. 自备苹果官方 `UniversalMac_27.3_26C5035r_Restore.ipsw`（或由工具自动生成 `SHNGROOT`）；
-3. 在「O1 多系统一键部署工具」中导入适配包与官方 IPSW，工具会自动从本机 Android 只读提取所需的 MT6639 / Mali 专有固件至 ESP、按动态 GPT LBA 渲染 `unixnu.toml`，并以纯净苹果 OOBE 模式部署；
-4. 若需启用屏下超声波指纹 Touch ID，需将您本机 Android 分区 `/mnt/vendor/persist/data/` 下的出厂超声波校准数据（如 `reefs.bin`）按本机只读方式提供给系统（本仓库与 Release **严禁**分发任何设备出厂校准文件）。
+3. 部署过程中，一键工具会自动从您本机 Android 只读提取全部所需专有固件与超声波指纹资产至 ESP（零闭源合规，公开包绝不包含）：
+   - Mali GPU (`mali_csffw.bin`) 与 MT6639 Wi-Fi 7 / 蓝牙固件（`/vendor/firmware/`）；
+   - Goodix 超声波指纹 TA (`gf_ta.ta`，`/odm/mitee/ta/a734ee00-*.ta`)；
+   - 本机出厂超声波校准数据（将 `/mnt/vendor/persist/data/` 只读打包为 JFFS v1 `dijun_reefs_factory.bin`，贴膜亦可直接录入）；
+4. 首次进入 macOS 时，`kernel.macho.gpuaddon` 会自动释放 `Library/` 守护组件，随后 `org.unixnu.dijun-esp-bootstrap.pl` 自动完成：
+   - 解压 `DijunStatus.app` 与系统浮层、以 `0600` 权限校验导入 `gf_ta.ta` 及出厂校准 `reefs.bin`（已录入指纹不会被覆盖）并热重启 `biometrickitd`；
+   - **导入核验通过后立即自动清理 ESP 上的临时暂存文件**（`gf_ta.ta`、`dijun_reefs_factory.bin`、`o1-system-overlay.tar`、`oobe-seed-manifest.json`），释放 ESP 空间并避免校准文件滞留明文分区；
+   - 同时兼容后续 **WoA (Windows on ARM)** 侧在 `ESP:\EFI\UniXNU\Firmware\` 写入更新固件与 `sync_manifest.json`（`o1_esp_sync_v1`），切回 macOS 后自动导入核验并清理 ESP！
 
 ### 方式 B：已在 macOS 27.3 内直接一键 OTA 更新
 1. 打开状态栏 **DijunStatus**（v1.1+）→ 切换到 **「系统更新 (OTA)」** 标签页（或菜单栏 **`⌘U`**）；
