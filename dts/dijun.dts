@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Xiaomi 15S Pro (dijun / O2S / XRING O1) board device tree for UniXNU macOS 27.3.
+ *
+ * Verified against:
+ *   - Shared XRING O1 SoC DTSI: UniXNU-xring-o1-common (dts/xring-o1.dtsi)
+ *   - Live FDT & /proc/iomem from device 25042PN24C (OS4.0.5.0.XODCN / Android 17 / Linux 6.18.21)
+ *   - Verified Project Silicium dijunPkg & O1-WoA-Drivers (o1touch, o1disp, o1batt, o1audio, o1dp)
+ */
+
+/dts-v1/;
+/include/ "xring-o1.dtsi"
+
+/ {
+    model = "XiaoMi Xring_o1 O2S";
+    compatible = "XiaoMi,Xring_o1-o2s", "XiaoMi,Franklin1-o2s", "xring,o1";
+
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "mediatek,mt6639-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3200000>;
+        status = "okay";
+    };
+
+    /*
+     * Live 16 GiB 3-bank physical RAM verified on dijun (25042PN24C):
+     *   - Bank 0: 0x000000000..0x0bfffffff (3 GiB, fragmented by TEE/XHEE/ADSP/DPU/CMA)
+     *   - Bank 1: 0x100000000..0x3ffffffff (12 GiB; only last 8 KiB border_prot_mem1@3ffffe000 reserved)
+     *   - Bank 2: 0x800000000..0x83fffffff (1 GiB; upper carveout reserved, omitted)
+     * Expose Bank 1 contiguous 12 GiB minus 8 KiB matching MemoryMapLib.c (0x100000000..0x3FFFFE000).
+     */
+    memory@100000000 {
+        device_type = "memory";
+        reg = <0x1 0x0 0x2 0xFFFFE000>;
+    };
+};
+
+/*
+ * XRING O1 3-cluster AMP topology for XNU Edge Scheduler (HAS_MCORE=1, MAX_CPU_CLUSTERS=3):
+ *   - E (Efficiency): cpu0..cpu1 (2x Cortex-A520) + cpu2..cpu3 (2x Cortex-A725L)
+ *   - M (Performance): cpu4..cpu7 (4x Cortex-A725H)
+ *   - P (Super):       cpu8..cpu9 (2x Cortex-X925)
+ */
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "M"; };
+&cpu5 { unixnu,cluster-type = "M"; };
+&cpu6 { unixnu,cluster-type = "M"; };
+&cpu7 { unixnu,cluster-type = "M"; };
+&cpu8 { unixnu,cluster-type = "P"; };
+&cpu9 { unixnu,cluster-type = "P"; };
+
+/* XRING O1 UFS 4.0/4.1 controller (dwc_ufs@e1a40000) */
+&ufs {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+/* Non-secure PERI_CRG, all 6 DW APB GPIO banks, SPMI & PERI_IOM */
+&peri_crg { status = "okay"; };
+&gpio0 { status = "okay"; };
+&gpio1 { status = "okay"; };
+&gpio2 { status = "okay"; };
+&gpio3 { status = "okay"; };
+&gpio4 { status = "okay"; };
+&gpio5 { status = "okay"; };
+&spmi { status = "okay"; };
+&peri_iom { status = "okay"; };
+
+/* USB-C DWC3 + ComboPHY + PTN3222 (I2C12 @ 0x4F); OTG_EN = GPIO7[15] (PAD_GPIO_230) */
+&i2c12 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+&hss1_crg { status = "okay"; };
+&lpis_actrl { status = "okay"; };
+&usb_sctrl { status = "okay"; };
+&usb_combophy_apb { status = "okay"; };
+&usb_combophy_tca { status = "okay"; };
+
+&dwc3 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+/*
+ * Board I2C buses verified on dijun:
+ *   - I2C0 : 2x CS35L43 SmartPA @ 0x40 (B) / 0x42 (T) — NEVER touch CS40L26A @ 0x43!
+ *   - I2C2 : CS47L92 audio codec @ 0x1A
+ *   - I2C4 : NU1652 wireless charging @ 0x41
+ *   - I2C6 : SC6601A sub-PMIC @ 0x61 + SC6601A_PD TCPC @ 0x62 + HL7603 @ 0x77
+ *   - I2C13: HL5281/FSA4480 USB-C switch @ 0x42 + cam PMIC WL28681C2 @ 0x35
+ *   - I2C20: bq27z561 standalone fuel gauge @ 0x55 + SC8585 master charge pump @ 0x6E
+ * Note: I2C9 unused on dijun; I2C10 is NFC nq@28 (no Pogo keyboard).
+ */
+&i2c6 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+&i2c20 {
+    status = "okay";
+    /delete-property/ interrupts;
+};

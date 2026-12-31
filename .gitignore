@@ -1,0 +1,28 @@
+# UniXNU local build & cache outputs
+.cache/
+local.toml
+out/
+ota_stage/
+__pycache__/
+*.pyc
+
+# Compiled artifacts & firmware/Apple payloads (never commit)
+*.o
+*.a
+*.so
+*.dylib
+*.bin
+*.fw
+*.img
+*.fd
+*.efi
+*.macho
+*.macho.*
+*.ipsw
+*.trustcache
+*.gpuaddon
+*.crypto-hmac.json
+scripts/fp/native_touchid/dijun-biometricd
+scripts/fp/native_touchid/jinghu-biometricd
+scripts/policies/
+.DS_Store

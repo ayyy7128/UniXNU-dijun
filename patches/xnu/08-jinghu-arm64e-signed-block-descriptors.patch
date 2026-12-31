@@ -1,0 +1,68 @@
+From: jinghu macOS 27.3 bring-up
+Subject: [PATCH] libkern: authenticate/resign PAC-signed Block_descriptor from stock Apple kexts
+
+Stock macOS 27.3 arm64e kexts (DriverKit / IOHIDFamily / IOUSBHostFamily) are
+compiled with Apple clang's ptrauth_signed_block_descriptors, signing
+Block_layout::descriptor with ptrauth_key_asda + blend(&aBlock->descriptor,
+0xC0BB). Open-source Linux clang builds source XNU with
+__has_feature(ptrauth_signed_block_descriptors) == 0, which previously caused a
+PAC data abort in __Block_copy() when DriverKit called OSAction::SetAbortedHandler().
+
+Detect signed kernel pointers dynamically via ((uintptr_t)d >> 47) != 0x1FFFFULL
+so both signed Apple-kext blocks and unsigned source-XNU blocks work cleanly.
+
+diff --git a/libkern/libclosure/runtime.cpp b/libkern/libclosure/runtime.cpp
+index 9fe6e7e..b0fa691 100644
+--- a/libkern/libclosure/runtime.cpp
++++ b/libkern/libclosure/runtime.cpp
+@@ -315,6 +315,18 @@ _Block_copy(const void *arg)
+ 		result->descriptor =
+ 		    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
+ 		    ptrauth_key_asda, newDesc);
++#elif __has_feature(ptrauth_calls)
++		if (_Block_descriptor_is_signed(aBlock->descriptor)) {
++			uintptr_t oldDesc =
++			    ptrauth_blend_discriminator(
++				&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
++			uintptr_t newDesc =
++			    ptrauth_blend_discriminator(
++				&result->descriptor, _Block_descriptor_ptrauth_discriminator);
++			result->descriptor =
++			    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
++			    ptrauth_key_asda, newDesc);
++		}
+ #endif
+ #endif
+ 
+diff --git a/libkern/libkern/Block_private.h b/libkern/libkern/Block_private.h
+index d1f1a36..6c13706 100644
+--- a/libkern/libkern/Block_private.h
++++ b/libkern/libkern/Block_private.h
+@@ -433,6 +433,13 @@ _Block_set_invoke_fn(struct Block_layout *block, void (*fn)(void *, ...))
+ 	_Block_set_function_pointer(block->invoke, fn);
+ }
+ 
++static inline bool
++_Block_descriptor_is_signed(const void *d)
++{
++	uintptr_t v = (uintptr_t)d;
++	return v != 0 && ((v >> 47) != 0x1FFFFULL);
++}
++
+ static inline void *
+ _Block_get_descriptor(struct Block_layout *aBlock)
+ {
+@@ -440,6 +447,13 @@ _Block_get_descriptor(struct Block_layout *aBlock)
+ 	uintptr_t disc = ptrauth_blend_discriminator(
+ 		&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+ 	return ptrauth_auth_data(aBlock->descriptor, ptrauth_key_asda, disc);
++#elif __has_feature(ptrauth_calls)
++	if (_Block_descriptor_is_signed(aBlock->descriptor)) {
++		uintptr_t disc = ptrauth_blend_discriminator(
++			&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
++		return ptrauth_auth_data(aBlock->descriptor, ptrauth_key_asda, disc);
++	}
++	return aBlock->descriptor;
+ #else
+ 	return aBlock->descriptor;
+ #endif

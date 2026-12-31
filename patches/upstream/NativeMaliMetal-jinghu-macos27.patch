@@ -1,0 +1,2086 @@
+diff --git a/air-to-nir/src/air_to_nir.cpp b/air-to-nir/src/air_to_nir.cpp
+index 49206c1..3bbd645 100644
+--- a/air-to-nir/src/air_to_nir.cpp
++++ b/air-to-nir/src/air_to_nir.cpp
+@@ -1233,7 +1233,8 @@ private:
+ 
+     bool can_materialize_buffer_va(const PointerRef &p) const {
+         if (p.kind == PtrKind::GlobalAddr) return true;
+-        if (entry_.stage == AirStage::Compute &&
++        if ((entry_.stage == AirStage::Compute || entry_.stage == AirStage::Vertex ||
++             entry_.stage == AirStage::Fragment) &&
+             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+              p.kind == PtrKind::ArgumentBuffer) &&
+             p.metal_index < 31u) {
+@@ -1246,7 +1247,8 @@ private:
+         if (p.kind == PtrKind::GlobalAddr) {
+             return effective_global_va(p);
+         }
+-        if (entry_.stage == AirStage::Compute &&
++        if ((entry_.stage == AirStage::Compute || entry_.stage == AirStage::Vertex ||
++             entry_.stage == AirStage::Fragment) &&
+             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+              p.kind == PtrKind::ArgumentBuffer) &&
+             p.metal_index < 31u) {
+@@ -6599,12 +6601,18 @@ private:
+                                 }
+                                 return nullptr;
+                             }
++                            case PtrKind::PredicatedOff:
++                                return nir_imm_true(&b_);
+                             case PtrKind::LocalAlloca:
+                             case PtrKind::ConstGlobalData:
+                             case PtrKind::FuncConstGlobal:
+                             case PtrKind::FunctionRef:
++                            case PtrKind::Sampler:
+                             case PtrKind::InlineSampler:
+                             case PtrKind::ThreadgroupBuffer:
++                            case PtrKind::BufferArray:
++                            case PtrKind::VisibleFuncTable:
++                            case PtrKind::VisibleFuncPtr:
+                                 return nir_imm_false(&b_);
+                             case PtrKind::Selected: {
+                                 if (!p.sel_cond || !p.sel_true || !p.sel_false) return nullptr;
+diff --git a/cache/src/nm_valhall_cache.cpp b/cache/src/nm_valhall_cache.cpp
+index 0162d76..731b4df 100644
+--- a/cache/src/nm_valhall_cache.cpp
++++ b/cache/src/nm_valhall_cache.cpp
+@@ -345,6 +345,7 @@ NmValhallSerializedReflection pack_reflection(const NmMaliReflection &r,
+     if (r.ftz_fp16)                    bf |= (1u << 21);
+     if (r.ftz_fp32)                    bf |= (1u << 22);
+     if (r.uses_dummy_sampler)          bf |= (1u << 23);
++    if (r.uses_buf_va_table)           bf |= (1u << 24);
+     out.bool_flags = bf;
+ 
+     uint32_t sf = 0u;
+@@ -435,6 +436,7 @@ NmMaliReflection unpack_reflection(const NmValhallSerializedReflection &in,
+     r.ftz_fp16                    = (bf & (1u << 21)) != 0u;
+     r.ftz_fp32                    = (bf & (1u << 22)) != 0u;
+     r.uses_dummy_sampler          = (bf & (1u << 23)) != 0u;
++    r.uses_buf_va_table           = (bf & (1u << 24)) != 0u;
+ 
+     const uint32_t sf = in.sysval_flags;
+     r.sysvals.uses_num_workgroups         = (sf & (1u << 0)) != 0u;
+diff --git a/compiler/include/nm_mali_compiler.h b/compiler/include/nm_mali_compiler.h
+index 26f1bd4..6f4cf16 100644
+--- a/compiler/include/nm_mali_compiler.h
++++ b/compiler/include/nm_mali_compiler.h
+@@ -263,6 +263,7 @@ struct NmMaliReflection {
+     bool uses_fp16 = false;
+     bool uses_bindless = false;
+     bool uses_dummy_sampler = false;
++    bool uses_buf_va_table = false;
+     bool uses_global_mem = false;
+     bool writes_global = false;
+     bool contains_barrier = false;
+diff --git a/compiler/src/mali_valhall_pipeline.cpp b/compiler/src/mali_valhall_pipeline.cpp
+index 8e2647e..e0cc150 100644
+--- a/compiler/src/mali_valhall_pipeline.cpp
++++ b/compiler/src/mali_valhall_pipeline.cpp
+@@ -1685,6 +1685,17 @@ NmMaliCompileResult nm_mali_compile_air_module(const nm::air::AirModule &mod,
+     refl.uses_fp16 = nir_uses_fp16;
+     refl.uses_bindless = res.air_meta.uses_bindless || (srt_ctx.table_mask != 0);
+     refl.uses_dummy_sampler = tex_norm_ctx.uses_dummy_sampler;
++    bool uses_buf_va_table = false;
++    for (const auto &binfo : res.air_meta.bindings) {
++        if (binfo.desc_slot == 31u && std::strcmp(binfo.name, "__nm_buf_va_table") == 0) {
++            uses_buf_va_table = true;
++            break;
++        }
++    }
++    refl.uses_buf_va_table = uses_buf_va_table;
++    if (uses_buf_va_table && refl.srt_max_slot[NM_MALI_SRT_TABLE_STAGE0] < 32u) {
++        refl.srt_max_slot[NM_MALI_SRT_TABLE_STAGE0] = 32u;
++    }
+     refl.uses_global_mem = nir_uses_global;
+     refl.writes_global = pan_info.writes_global;
+     refl.contains_barrier = pan_info.contains_barrier;
+diff --git a/csf-mali/include/nm_mali_blit_kernels.hpp b/csf-mali/include/nm_mali_blit_kernels.hpp
+index cab6f75..ac41e4b 100644
+--- a/csf-mali/include/nm_mali_blit_kernels.hpp
++++ b/csf-mali/include/nm_mali_blit_kernels.hpp
+@@ -1074,4 +1074,190 @@ inline BuiltAirShader build_fs_empty_depth_only() {
+     return {std::move(mb.mod), std::move(ep)};
+ }
+ 
++
++/* Uniform params block for RenderPass 2D texture point-sample blit (AFBC <-> AFBC/Linear). */
++struct NmBlitTex2DPointParams {
++    float off_x;   /* float(src_x) - float(dst_x) */
++    float off_y;   /* float(src_y) - float(dst_y) */
++    float inv_sw;  /* 1.0f / float(src_mip_w) */
++    float inv_sh;  /* 1.0f / float(src_mip_h) */
++};
++
++/* Fullscreen-triangle Vertex Shader (vertex_id 0..2 -> NDC (-1,-1), (3,-1), (-1,3)). */
++inline BuiltAirShader build_vs_blit_fullscreen_tri() {
++    ModBuilder mb;
++    const uint32_t ti1 = mb.t_int(1);
++    const uint32_t ti32 = mb.t_int(32);
++    const uint32_t tf32 = mb.t_float();
++    const uint32_t tv4f = mb.t_vec(tf32, 4);
++
++    const uint32_t tfn = mb.t_fn(tv4f, {ti32});
++    const uint32_t fidx = mb.add_func("nm_vs_blit_fullscreen_tri", tfn, false);
++    const uint32_t c0 = mb.add_const_int(ti32, 0);
++    const uint32_t c1 = mb.add_const_int(ti32, 1);
++    const uint32_t c2 = mb.add_const_int(ti32, 2);
++    const uint32_t c3 = mb.add_const_int(ti32, 3);
++    const uint32_t cf_m1 = mb.add_const_float(tf32, -1.0f);
++    const uint32_t cf_0  = mb.add_const_float(tf32,  0.0f);
++    const uint32_t cf_1  = mb.add_const_float(tf32,  1.0f);
++    const uint32_t cf_3  = mb.add_const_float(tf32,  3.0f);
++    const uint32_t u_v4f = mb.add_const_undef(tv4f);
++
++    mb.begin_func_body(fidx, 1);
++    const uint32_t a_vid = mb.mod.functions[fidx].arg_value_ids[0];
++
++    AirInst eq1{}; eq1.kind = InstKind::Cmp; eq1.type_id = ti1; eq1.opcode = 32; eq1.operands = {a_vid, c1};
++    const uint32_t is1 = mb.emit(fidx, 0, std::move(eq1), true);
++    AirInst eq2{}; eq2.kind = InstKind::Cmp; eq2.type_id = ti1; eq2.opcode = 32; eq2.operands = {a_vid, c2};
++    const uint32_t is2 = mb.emit(fidx, 0, std::move(eq2), true);
++
++    AirInst sx{}; sx.kind = InstKind::Select; sx.type_id = tf32; sx.operands = {is1, cf_3, cf_m1};
++    const uint32_t vx = mb.emit(fidx, 0, std::move(sx), true);
++    AirInst sy{}; sy.kind = InstKind::Select; sy.type_id = tf32; sy.operands = {is2, cf_3, cf_m1};
++    const uint32_t vy = mb.emit(fidx, 0, std::move(sy), true);
++
++    uint32_t v = u_v4f;
++    auto ins = [&](uint32_t val, uint32_t lane) {
++        AirInst i{}; i.kind = InstKind::InsertElement; i.type_id = tv4f; i.operands = {v, val, lane};
++        v = mb.emit(fidx, 0, std::move(i), true);
++    };
++    ins(vx, c0); ins(vy, c1); ins(cf_0, c2); ins(cf_1, c3);
++
++    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {v};
++    mb.emit(fidx, 0, std::move(ret), false);
++
++    AirEntryPointMeta ep;
++    ep.stage = AirStage::Vertex;
++    ep.func_val_id = mb.mod.functions[fidx].value_id;
++    ep.func_name = "nm_vs_blit_fullscreen_tri";
++    ep.inputs = { make_sys_arg(0, AirArgKind::VertexId) };
++    AirOutputMeta o0{};
++    o0.struct_elem_index = 0;
++    o0.kind = AirOutputKind::Position;
++    o0.type_name = "float4";
++    ep.outputs = { o0 };
++    mb.mod.entries.push_back(ep);
++    mb.mod.precompute_type_layouts();
++    return {std::move(mb.mod), std::move(ep)};
++}
++
++/* Fragment Shader: exact pixel-to-pixel point-sample of texture2d(0) with sampler(0) -> RT0.
++ * Hardware-decompresses AFBC source and hardware-compresses AFBC destination in one pass. */
++inline BuiltAirShader build_fs_blit_tex2d_point() {
++    ModBuilder mb;
++    const uint32_t ti1 = mb.t_int(1);
++    const uint32_t ti8 = mb.t_int(8);
++    const uint32_t ti32 = mb.t_int(32);
++    const uint32_t tf32 = mb.t_float();
++    const uint32_t tv2i = mb.t_vec(ti32, 2);
++    const uint32_t tv2f = mb.t_vec(tf32, 2);
++    const uint32_t tv4f = mb.t_vec(tf32, 4);
++    const uint32_t t_tex = mb.t_ptr(mb.t_opaque("struct._texture_2d_t"), 1);
++    const uint32_t t_smp = mb.t_ptr(mb.t_opaque("struct._sampler_t"), 2);
++    const uint32_t t_sres = mb.t_struct({tv4f, ti8}, "BlitTexRes");
++    const uint32_t t_prm = mb.t_struct({tf32, tf32, tf32, tf32}, "BlitTex2DPrm");
++    const uint32_t tp_prm = mb.t_ptr(t_prm, 2);
++    const uint32_t tp_prm_f32 = mb.t_ptr(tf32, 2);
++
++    const uint32_t tfn = mb.t_fn(tv4f, {t_tex, t_smp, tp_prm, tv4f});
++    const uint32_t fidx = mb.add_func("nm_fs_blit_tex2d_point", tfn, false);
++    const uint32_t samp_fn = mb.add_func(
++        "air.sample_texture_2d.v4f32",
++        mb.t_fn(t_sres, {t_tex, t_smp, tv2f, ti1, tv2i, ti1, tf32, tf32, ti32}), true);
++
++    const uint32_t c_false = mb.add_const_int(ti1, 0);
++    const uint32_t c_true = mb.add_const_int(ti1, 1);
++    const uint32_t c0 = mb.add_const_int(ti32, 0);
++    const uint32_t c1 = mb.add_const_int(ti32, 1);
++    const uint32_t c2 = mb.add_const_int(ti32, 2);
++    const uint32_t c3 = mb.add_const_int(ti32, 3);
++    const uint32_t cf_0 = mb.add_const_float(tf32, 0.0f);
++    const uint32_t c_zero_v2i = mb.add_const_null(tv2i);
++    const uint32_t u_v2f = mb.add_const_undef(tv2f);
++
++    mb.begin_func_body(fidx, 1);
++    const uint32_t a_src = mb.mod.functions[fidx].arg_value_ids[0];
++    const uint32_t a_smp = mb.mod.functions[fidx].arg_value_ids[1];
++    const uint32_t a_prm = mb.mod.functions[fidx].arg_value_ids[2];
++    const uint32_t a_pos = mb.mod.functions[fidx].arg_value_ids[3];
++
++    auto load_f = [&](uint32_t field_ci) -> uint32_t {
++        AirInst g{}; g.kind = InstKind::Gep; g.type_id = tp_prm_f32; g.aux_type_id = t_prm;
++        g.operands = {a_prm, c0, field_ci};
++        uint32_t p = mb.emit(fidx, 0, std::move(g), true);
++        AirInst l{}; l.kind = InstKind::Load; l.type_id = tf32; l.alignment = 4; l.operands = {p};
++        return mb.emit(fidx, 0, std::move(l), true);
++    };
++
++    AirInst ex{}; ex.kind = InstKind::ExtractElement; ex.type_id = tf32; ex.operands = {a_pos, c0};
++    const uint32_t fx = mb.emit(fidx, 0, std::move(ex), true);
++    AirInst ey{}; ey.kind = InstKind::ExtractElement; ey.type_id = tf32; ey.operands = {a_pos, c1};
++    const uint32_t fy = mb.emit(fidx, 0, std::move(ey), true);
++
++    const uint32_t off_x = load_f(c0);
++    const uint32_t off_y = load_f(c1);
++    const uint32_t inv_sw = load_f(c2);
++    const uint32_t inv_sh = load_f(c3);
++
++    AirInst ax{}; ax.kind = InstKind::BinOp; ax.type_id = tf32; ax.opcode = 0u; ax.operands = {fx, off_x};
++    const uint32_t sx = mb.emit(fidx, 0, std::move(ax), true);
++    AirInst ay{}; ay.kind = InstKind::BinOp; ay.type_id = tf32; ay.opcode = 0u; ay.operands = {fy, off_y};
++    const uint32_t sy = mb.emit(fidx, 0, std::move(ay), true);
++
++    AirInst mu{}; mu.kind = InstKind::BinOp; mu.type_id = tf32; mu.opcode = 2u; mu.operands = {sx, inv_sw};
++    const uint32_t u = mb.emit(fidx, 0, std::move(mu), true);
++    AirInst mv{}; mv.kind = InstKind::BinOp; mv.type_id = tf32; mv.opcode = 2u; mv.operands = {sy, inv_sh};
++    const uint32_t v = mb.emit(fidx, 0, std::move(mv), true);
++
++    AirInst uv0{}; uv0.kind = InstKind::InsertElement; uv0.type_id = tv2f; uv0.operands = {u_v2f, u, c0};
++    const uint32_t t_uv0 = mb.emit(fidx, 0, std::move(uv0), true);
++    AirInst uv1{}; uv1.kind = InstKind::InsertElement; uv1.type_id = tv2f; uv1.operands = {t_uv0, v, c1};
++    const uint32_t uv = mb.emit(fidx, 0, std::move(uv1), true);
++
++    AirInst sc{}; sc.kind = InstKind::Call; sc.type_id = t_sres;
++    sc.callee_val_id = mb.mod.functions[samp_fn].value_id;
++    sc.operands = {a_src, a_smp, uv, c_false, c_zero_v2i, c_true, cf_0, cf_0, c0};
++    const uint32_t sres = mb.emit(fidx, 0, std::move(sc), true);
++
++    AirInst ev{}; ev.kind = InstKind::ExtractValue; ev.type_id = tv4f; ev.operands = {sres}; ev.indices = {0};
++    const uint32_t col = mb.emit(fidx, 0, std::move(ev), true);
++
++    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {col};
++    mb.emit(fidx, 0, std::move(ret), false);
++
++    AirEntryPointMeta ep;
++    ep.stage = AirStage::Fragment;
++    ep.func_val_id = mb.mod.functions[fidx].value_id;
++    ep.func_name = "nm_fs_blit_tex2d_point";
++
++    AirArgMeta arg_src{};
++    arg_src.arg_index = 0; arg_src.kind = AirArgKind::Texture;
++    arg_src.location_index = 0; arg_src.has_location_index = true;
++    arg_src.tex_dim = 2; arg_src.access = NM_AIR_ACCESS_READ; arg_src.type_name = "float";
++
++    AirArgMeta arg_smp{};
++    arg_smp.arg_index = 1; arg_smp.kind = AirArgKind::Sampler;
++    arg_smp.location_index = 0; arg_smp.has_location_index = true;
++
++    AirArgMeta arg_pos = make_sys_arg(3, AirArgKind::Position);
++    arg_pos.arg_name = "position";
++    arg_pos.type_name = "float4";
++
++    ep.inputs = {
++        arg_src,
++        arg_smp,
++        make_buf_arg(2, 0, 2, NM_AIR_ACCESS_READ, 16, 4),
++        arg_pos,
++    };
++    AirOutputMeta o0{};
++    o0.struct_elem_index = 0;
++    o0.kind = AirOutputKind::RenderTarget;
++    o0.rt_index = 0;
++    o0.type_name = "float4";
++    ep.outputs = { o0 };
++    mb.mod.entries.push_back(ep);
++    mb.mod.precompute_type_layouts();
++    return {std::move(mb.mod), std::move(ep)};
++}
++
+ } // namespace nm::mali::blit_kernels
+diff --git a/csf-mali/include/nm_mali_csf.h b/csf-mali/include/nm_mali_csf.h
+index 65289f2..c252f6f 100644
+--- a/csf-mali/include/nm_mali_csf.h
++++ b/csf-mali/include/nm_mali_csf.h
+@@ -368,6 +368,7 @@ typedef struct NmMaliCsfShaderDesc {
+     uint32_t inline_sampler_count;
+     uint32_t srt_max_slot0; /* Max SRT Table 0 slot+1 referenced by shader (0 -> infer from bindings) */
+     bool uses_dummy_sampler; /* True -> emit MALI_DESCRIPTOR_TYPE_SAMPLER at SRT Table 0 slot 255 */
++    bool uses_buf_va_table;  /* True -> emit 256B uint64_t[32] VA table BUFFER at SRT Table 0 slot 31 */
+     uint32_t srt_max_slot1;  /* Max SRT Table 1 slot+1 referenced for dual-use storage textures */
+ } NmMaliCsfShaderDesc;
+ 
+diff --git a/csf-mali/include/nm_mali_csf_bridge.hpp b/csf-mali/include/nm_mali_csf_bridge.hpp
+index 0fba8cc..3a92860 100644
+--- a/csf-mali/include/nm_mali_csf_bridge.hpp
++++ b/csf-mali/include/nm_mali_csf_bridge.hpp
+@@ -103,6 +103,7 @@ inline int32_t upload_compiled_shader(NmMaliGpuArena *arena,
+     d.inline_sampler_count = static_cast<uint32_t>(out.inline_samplers_storage.size());
+     d.srt_max_slot0 = r.srt_max_slot[0];
+     d.uses_dummy_sampler = r.uses_dummy_sampler;
++    d.uses_buf_va_table = r.uses_buf_va_table;
+     d.srt_max_slot1 = r.srt_max_slot[1];
+     return NM_MALI_CSF_OK;
+ }
+diff --git a/csf-mali/src/csf_mali_v13.c b/csf-mali/src/csf_mali_v13.c
+index 4b635f3..700be24 100644
+--- a/csf-mali/src/csf_mali_v13.c
++++ b/csf-mali/src/csf_mali_v13.c
+@@ -1075,6 +1075,11 @@ static int32_t emit_srt_table0(NmMaliGpuArena *arena,
+             if (slot + 1u > max_slot_plus1) max_slot_plus1 = slot + 1u;
+         }
+     }
++    if (shader && shader->uses_buf_va_table) {
++        if (32u > max_slot_plus1) {
++            max_slot_plus1 = 32u;
++        }
++    }
+     if (shader && shader->uses_dummy_sampler) {
+         if (NM_SRT_DUMMY_SAMPLER_SLOT + 1u > max_slot_plus1) {
+             max_slot_plus1 = NM_SRT_DUMMY_SAMPLER_SLOT + 1u;
+@@ -1242,6 +1247,27 @@ static int32_t emit_srt_table0(NmMaliGpuArena *arena,
+         }
+     }
+ 
++    if (shader && shader->uses_buf_va_table) {
++        void *va_tbl_cpu = NULL;
++        uint64_t va_tbl_gpu = 0u;
++        rc = nm_mali_arena_alloc(arena, 256u, 64u, &va_tbl_cpu, &va_tbl_gpu);
++        if (rc != NM_MALI_CSF_OK) return rc;
++        uint64_t *va_entries = (uint64_t *)va_tbl_cpu;
++        memset(va_entries, 0, 256u);
++        for (uint32_t i = 0; i < b->buffer_count; ++i) {
++            if (b->buffers[i].slot < 31u) {
++                va_entries[b->buffers[i].slot] = b->buffers[i].gpu_va;
++            }
++        }
++        pan_cast_and_pack(slots + (size_t)31u * 32u, BUFFER, cfg) {
++            cfg.type = MALI_DESCRIPTOR_TYPE_BUFFER;
++            cfg.buffer_type = MALI_BUFFER_TYPE_SIMPLE;
++            cfg.address = va_tbl_gpu;
++            cfg.size = 256u;
++            cfg.size_hi = 0u;
++        }
++    }
++
+     if (shader && shader->uses_dummy_sampler) {
+         pack_mali_dummy_sampler(slots + (size_t)NM_SRT_DUMMY_SAMPLER_SLOT * 32u);
+     }
+diff --git a/runner-ios/include/xring_mali_transport.hpp b/runner-ios/include/xring_mali_transport.hpp
+index aa21b2c..f9b0da2 100644
+--- a/runner-ios/include/xring_mali_transport.hpp
++++ b/runner-ios/include/xring_mali_transport.hpp
+@@ -323,6 +323,114 @@ public:
+         return true;
+     }
+ 
++    /* Boot 84: Sparse-core TLS allocation for Immortalis-G925 MC16 (shader_present=0x5770677,
++     * 16 physical cores spread across core_id_range=27). Reserves ONE contiguous GPU VA window
++     * of core_id_range * per_core_bytes, but allocates & maps physical backing BOs ONLY for
++     * physically present shader cores — saving 11/27 (41% = 352 MiB at 16K/thr) of wired RAM! */
++    bool alloc_tls_bo_sparse(uint64_t per_core_bytes, uint32_t core_id_range, XringMaliBo &out) {
++        out = {};
++        last_error_.clear();
++        if (conn_ == 0 || per_core_bytes == 0u || core_id_range == 0u || core_id_range > 64u) {
++            last_error_ = "tls_sparse: invalid arg/conn";
++            return false;
++        }
++        const uint64_t total_bytes = per_core_bytes * static_cast<uint64_t>(core_id_range);
++        const uint64_t mask = info_.shader_present;
++        if (mask == 0ULL || (per_core_bytes & (kHostWcPageBytes - 1ULL)) != 0ULL) {
++            return alloc_bo_gpu_only(total_bytes, out);
++        }
++        uint32_t present_cnt = 0u;
++        for (uint32_t c = 0u; c < core_id_range; ++c) {
++            if ((mask & (1ULL << c)) != 0ULL) ++present_cnt;
++        }
++        if (present_cnt == 0u || present_cnt >= core_id_range) {
++            return alloc_bo_gpu_only(total_bytes, out);
++        }
++
++        static constexpr uint64_t kChunkMaxBytes = 32ULL * 1024ULL * 1024ULL;
++        const uint64_t total_aligned = (total_bytes + 65535ULL) & ~65535ULL;
++        const uint64_t base_gpu_va = alloc_va(total_aligned);
++
++        std::vector<XringMaliBo::Chunk> chunks;
++        auto cleanup = [&]() {
++            for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
++                XringMaliAbiVmUnmap ureq{ it->gpu_va, it->bytes };
++                (void)call(XRING_MALI_METHOD_VM_UNMAP, &ureq, sizeof(ureq), nullptr, nullptr);
++                XringMaliAbiBoFree freq{ it->handle };
++                (void)call(XRING_MALI_METHOD_BO_FREE, &freq, sizeof(freq), nullptr, nullptr);
++            }
++            free_va(base_gpu_va, total_aligned);
++        };
++
++        uint32_t c = 0u;
++        while (c < core_id_range) {
++            if ((mask & (1ULL << c)) == 0ULL) { ++c; continue; }
++            const uint32_t run_start = c;
++            while (c < core_id_range && (mask & (1ULL << c)) != 0ULL) ++c;
++            const uint64_t run_va = base_gpu_va + static_cast<uint64_t>(run_start) * per_core_bytes;
++            const uint64_t run_bytes = static_cast<uint64_t>(c - run_start) * per_core_bytes;
++
++            uint64_t off = 0u;
++            while (off < run_bytes) {
++                const uint64_t chunk_sz = std::min<uint64_t>(kChunkMaxBytes, run_bytes - off);
++                XringMaliAbiBoAlloc req{};
++                req.bytes = chunk_sz;
++                req.flags = XRING_MALI_BO_FLAG_WRITE_COMBINE;
++                req.align_log2 = 14u;
++                XringMaliAbiBoAllocReply rep{};
++                size_t rep_sz = sizeof(rep);
++                kern_return_t kr_alloc = call(XRING_MALI_METHOD_BO_ALLOC, &req, sizeof(req), &rep, &rep_sz);
++                if (kr_alloc != KERN_SUCCESS || rep.handle == 0 || rep.bytes != chunk_sz) {
++                    char buf[112];
++                    std::snprintf(buf, sizeof(buf), "BO_ALLOC(tls_sparse sz=%llu/%llu) kr=0x%x",
++                                  static_cast<unsigned long long>(chunk_sz),
++                                  static_cast<unsigned long long>(total_aligned), kr_alloc);
++                    last_error_ = buf;
++                    if (rep.handle != 0) {
++                        XringMaliAbiBoFree freq{ rep.handle };
++                        (void)call(XRING_MALI_METHOD_BO_FREE, &freq, sizeof(freq), nullptr, nullptr);
++                    }
++                    cleanup();
++                    return false;
++                }
++                XringMaliAbiVmMap vreq{};
++                vreq.handle = rep.handle;
++                vreq.gpu_va = run_va + off;
++                vreq.size = rep.bytes;
++                vreq.bo_offset = 0;
++                vreq.flags = XRING_MALI_VM_FLAG_READ | XRING_MALI_VM_FLAG_WRITE;
++                XringMaliAbiVmMapReply vrep{};
++                size_t vrep_sz = sizeof(vrep);
++                kern_return_t kr_vm = call(XRING_MALI_METHOD_VM_MAP, &vreq, sizeof(vreq), &vrep, &vrep_sz);
++                if (kr_vm != KERN_SUCCESS) {
++                    char buf[112];
++                    std::snprintf(buf, sizeof(buf), "VM_MAP(tls_sparse sz=%llu/%llu) kr=0x%x",
++                                  static_cast<unsigned long long>(chunk_sz),
++                                  static_cast<unsigned long long>(total_aligned), kr_vm);
++                    last_error_ = buf;
++                    XringMaliAbiBoFree freq{ rep.handle };
++                    (void)call(XRING_MALI_METHOD_BO_FREE, &freq, sizeof(freq), nullptr, nullptr);
++                    cleanup();
++                    return false;
++                }
++                chunks.push_back(XringMaliBo::Chunk{ rep.handle, vrep.gpu_va, rep.bytes });
++                off += rep.bytes;
++            }
++        }
++
++        out.handle = chunks[0].handle;
++        out.bytes = total_aligned;
++        out.cpu_token = 0u;
++        out.cpu_ptr = nullptr;
++        out.gpu_va = base_gpu_va;
++        out.exec = false;
++        out.imported = false;
++        out.gpu_only = true;
++        out.chunks = std::move(chunks);
++        bos_map_[out.handle] = out;
++        return true;
++    }
++
+     bool alloc_bo(uint64_t min_bytes, bool exec, XringMaliBo &out) {
+         out = {};
+         const uint64_t aligned = (min_bytes + kHostWcPageBytes - 1ULL) & ~(kHostWcPageBytes - 1ULL);
+@@ -658,6 +766,75 @@ public:
+         return false;
+     }
+ 
++    bool submit_async(uint32_t subqueue_idx, uint64_t cs_gpu_va, uint32_t cs_bytes,
++                      uint64_t &out_fence, uint32_t &out_group_state) {
++        out_fence = 0u;
++        out_group_state = 0u;
++        if (group_.group_id == 0u) return false;
++
++        arm64_dsb_oshst();
++
++        XringMaliAbiGroupSubmit sreq{};
++        sreq.group_id = group_.group_id;
++        sreq.stream_addr = cs_gpu_va;
++        sreq.stream_size = cs_bytes;
++        sreq.subqueue_idx = subqueue_idx;
++        sreq.latest_flush = 0u;
++        sreq.flags = 0u; /* Non-blocking CSF ring submit; completion waited asynchronously */
++
++        XringMaliAbiGroupSubmitReply srep{};
++        size_t srep_sz = sizeof(srep);
++        kern_return_t kr = call(XRING_MALI_METHOD_GROUP_SUBMIT, &sreq, sizeof(sreq), &srep, &srep_sz);
++        if (kr == KERN_SUCCESS && srep.fence != 0u) {
++            out_fence = srep.fence;
++            out_group_state = XRING_MALI_GROUP_STATE_OK;
++            iokit_calls_saved_.fetch_add(2u, std::memory_order_relaxed);
++            return true;
++        }
++
++        XringMaliAbiGroupGetState greq{ group_.group_id };
++        XringMaliAbiGroupGetStateReply grep{};
++        size_t grep_sz = sizeof(grep);
++        if (call(XRING_MALI_METHOD_GROUP_GET_STATE, &greq, sizeof(greq), &grep, &grep_sz) == KERN_SUCCESS) {
++            out_group_state = grep.state;
++        }
++        std::fprintf(stderr, "GROUP_SUBMIT_ASYNC(subq=%u, va=0x%llx, sz=%u) failed kr=0x%x state=0x%x\n",
++                     subqueue_idx, static_cast<unsigned long long>(cs_gpu_va), cs_bytes, kr, out_group_state);
++        return false;
++    }
++
++    bool wait_fence(uint32_t subqueue_idx, uint64_t fence, uint64_t timeout_ns,
++                    uint32_t &out_group_state) {
++        out_group_state = 0u;
++        if (group_.group_id == 0u || fence == 0u) return false;
++
++        XringMaliAbiGroupWait wreq{};
++        wreq.group_id = group_.group_id;
++        wreq.fence = fence;
++        wreq.timeout_ns = timeout_ns;
++        wreq.subqueue_idx = subqueue_idx;
++
++        XringMaliAbiGroupWaitReply wrep{};
++        size_t wrep_sz = sizeof(wrep);
++        kern_return_t kr = call(XRING_MALI_METHOD_GROUP_WAIT, &wreq, sizeof(wreq), &wrep, &wrep_sz);
++        out_group_state = wrep.group_state;
++        if (kr == KERN_SUCCESS && wrep.completed_fence >= fence &&
++            (wrep.group_state & XRING_MALI_GROUP_STATE_FATAL_FAULT) == 0u) {
++            arm64_dmb_osh();
++            return true;
++        }
++
++        XringMaliAbiGroupGetState greq{ group_.group_id };
++        XringMaliAbiGroupGetStateReply grep{};
++        size_t grep_sz = sizeof(grep);
++        if (call(XRING_MALI_METHOD_GROUP_GET_STATE, &greq, sizeof(greq), &grep, &grep_sz) == KERN_SUCCESS) {
++            out_group_state = grep.state;
++        }
++        std::fprintf(stderr, "GROUP_WAIT(subq=%u, fence=%llu) failed kr=0x%x state=0x%x\n",
++                     subqueue_idx, static_cast<unsigned long long>(fence), kr, out_group_state);
++        return false;
++    }
++
+ private:
+     kern_return_t call(uint32_t method, const void *in_buf, size_t in_len,
+                        void *out_buf, size_t *out_len) const {
+diff --git a/runtime/include/nm_mali_runtime.hpp b/runtime/include/nm_mali_runtime.hpp
+index 59cfaf9..8502b44 100644
+--- a/runtime/include/nm_mali_runtime.hpp
++++ b/runtime/include/nm_mali_runtime.hpp
+@@ -56,6 +56,10 @@ public:
+     virtual bool alloc_bo_gpu_only(uint64_t size, uint64_t align, NmGpuAllocation &out) {
+         return alloc_bo(size, align, false, out);
+     }
++    virtual bool alloc_bo_tls_sparse(uint64_t per_core_bytes, uint32_t core_id_range,
++                                     uint64_t align, NmGpuAllocation &out) {
++        return alloc_bo_gpu_only(per_core_bytes * uint64_t(core_id_range), align, out);
++    }
+     virtual std::string last_alloc_error() const { return {}; }
+     virtual bool import_host_bo(void *user_ptr, uint64_t size, bool read_only, NmGpuAllocation &out) = 0;
+     /* Wave 3.0c P1-1: opt-in seed-tracked IOSurface import flag (defaults cleanly to import_host_bo) */
+@@ -82,6 +86,17 @@ public:
+         err = "INmMaliBackend::submit_batch not implemented";
+         return false;
+     }
++    virtual bool supports_async_batch() const { return false; }
++    virtual bool submit_batch_async(const NmMaliGpuArena & /*arena*/, const NmMaliCsfBatchOut & /*batch*/,
++                                    uint64_t & /*out_fence*/, std::string &err) {
++        err = "INmMaliBackend::submit_batch_async not implemented";
++        return false;
++    }
++    virtual bool wait_batch_fence(uint64_t /*fence*/, uint64_t /*timeout_ns*/,
++                                  uint32_t & /*out_group_state*/, std::string &err) {
++        err = "INmMaliBackend::wait_batch_fence not implemented";
++        return false;
++    }
+ };
+ 
+ class NmMaliDevice;
+@@ -350,18 +365,18 @@ private:
+ class NmMaliEvent {
+ public:
+     virtual ~NmMaliEvent() = default;
+-    uint64_t signaled_value() const { return value_.load(std::memory_order_acquire); }
++    virtual uint64_t signaled_value() const { return value_.load(std::memory_order_acquire); }
+     virtual void set_signaled_value(uint64_t v) { value_.store(v, std::memory_order_release); }
+ 
+ protected:
+     std::atomic<uint64_t> value_{0u};
+ };
+ 
+-class NmMaliSharedEvent final : public NmMaliEvent {
++class NmMaliSharedEvent : public NmMaliEvent {
+ public:
+     void set_signaled_value(uint64_t v) override;
+-    bool wait_until_signaled(uint64_t target_value, uint32_t timeout_ms) const;
+-    void notify_at_value(uint64_t target_value, std::function<void(uint64_t)> cb);
++    virtual bool wait_until_signaled(uint64_t target_value, uint32_t timeout_ms) const;
++    virtual void notify_at_value(uint64_t target_value, std::function<void(uint64_t)> cb);
+ 
+ private:
+     struct Listener {
+@@ -1175,6 +1190,13 @@ public:
+     void end_encoding();
+ 
+ private:
++    bool blit_tex2d_via_render_pass(std::shared_ptr<NmMaliTexture> src,
++                                    uint32_t src_x, uint32_t src_y,
++                                    uint32_t src_level, uint32_t src_slice,
++                                    std::shared_ptr<NmMaliTexture> dst,
++                                    uint32_t dst_x, uint32_t dst_y,
++                                    uint32_t dst_level, uint32_t dst_slice,
++                                    uint32_t width, uint32_t height);
+     NmMaliCommandBuffer &cb_;
+     bool ended_ = false;
+ };
+@@ -1218,6 +1240,8 @@ public:
+     double gpu_start_time() const;
+     double gpu_end_time() const;
+ 
++    friend struct NmMaliQueueState;
++
+     /* Internal execution entry called by NmMaliCommandQueue worker thread */
+     void execute_on_queue_thread(const std::shared_ptr<NmMaliQueueState> &active_q = nullptr);
+ 
+@@ -1396,13 +1420,20 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
+     uint64_t ensure_geom_buf_bo_on_worker();
+     uint64_t ensure_sample_pos_bo_on_worker();
+     NmGpuAllocation *ensure_arena_bo_on_worker(uint64_t required_bytes);
++    NmGpuAllocation *acquire_arena_slot_on_worker(uint64_t required_bytes, uint32_t &out_slot);
++    void release_arena_slot(uint32_t slot);
++    void drain_in_flight_on_worker(uint32_t exclude_slot = kArenaSlots);
++    bool has_in_flight_written_overlap(const uint64_t *aliases, size_t count);
+ 
++    static constexpr uint32_t kArenaSlots = 3u;
+     std::shared_ptr<NmMaliDevice> dev;
+     NmGpuAllocation tls_bo{};
+     NmGpuAllocation wls_bo{};
+     NmGpuAllocation geom_buf_bo{};
+     NmGpuAllocation sample_pos_bo{};
+-    NmGpuAllocation arena_bo{};
++    NmGpuAllocation arena_bos[kArenaSlots]{};
++    bool arena_slot_busy[kArenaSlots]{};
++    uint32_t next_arena_slot = 0u;
+     /* Wave 3.0c P1-2: cached WB staging buffer for CSF/descriptor assembly before 1 sequential WC memcpy */
+     std::vector<uint8_t> arena_shadow_buf;
+ 
+@@ -1454,9 +1485,40 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
+     std::condition_variable cv;
+     std::deque<QueueSlot> slots;
+     uint64_t next_slot_id = 1u;
++    struct PendingBatchCompletion {
++        std::shared_ptr<NmMaliCommandBuffer> cb;
++        std::shared_ptr<NmGpuScratchBo> tls_ref;
++        std::shared_ptr<NmGpuScratchBo> wls_ref;
++        uint64_t fence = 0u;
++        uint32_t arena_slot = 0u;
++        uint64_t scanout_cmd_id = 0u;
++        bool scanout_active = false;
++        uint64_t cpu_us = 0u;
++        std::vector<uint64_t> written_aliases;
++        std::vector<std::shared_ptr<NmMaliTexture>> iosurface_writes;
++        std::vector<OpTelemetryNote> op_notes;
++        uint32_t batch_op_count = 0u;
++        uint32_t intra_flush_count = 0u;
++        uint32_t dedup_desc_hits = 0u;
++        uint32_t srt_dedup_hits = 0u;
++        uint32_t fau_dedup_hits = 0u;
++        uint32_t baked_desc_hits = 0u;
++        uint32_t partial_bbox_pass_count = 0u;
++        uint64_t partial_bbox_tiles_saved = 0u;
++        uint32_t hsr_pass_count = 0u;
++    };
++    void enqueue_completion_on_worker(PendingBatchCompletion item);
++
+     std::thread worker;
+     bool worker_started = false;
+     bool stop = false;
++
++    std::mutex comp_mu;
++    std::condition_variable comp_cv;
++    std::deque<PendingBatchCompletion> pending_completions;
++    std::thread comp_worker;
++    bool comp_started = false;
++    bool comp_stop = false;
+ };
+ 
+ class NmMaliCommandQueue : public std::enable_shared_from_this<NmMaliCommandQueue> {
+@@ -1532,7 +1594,15 @@ public:
+     bool alloc_bo_with_oom_retry(uint64_t size, uint64_t align, bool executable, NmGpuAllocation &out);
+     bool alloc_bo_uninit_with_oom_retry(uint64_t size, uint64_t align, NmGpuAllocation &out);
+     bool alloc_bo_gpu_only_with_oom_retry(uint64_t size, uint64_t align, NmGpuAllocation &out);
++    bool alloc_bo_tls_sparse_with_oom_retry(uint64_t per_core_bytes, uint32_t core_id_range,
++                                            uint64_t align, NmGpuAllocation &out);
+     bool purge_idle_iosurface_bo_cache();
++    void set_scratch_cache_limit(uint64_t max_bytes) {
++        std::lock_guard<std::mutex> lk(scratch_bo_mu_);
++        max_cached_scratch_bytes_ = max_bytes;
++    }
++    void purge_idle_scratch_bos();
++    void purge_idle_large_scratch_bos(uint64_t min_bytes, uint64_t idle_ns);
+     void set_iosurface_idle_limits(size_t max_entries, uint64_t max_bytes) {
+         std::lock_guard<std::mutex> lk(iosurf_bo_mu_);
+         iosurf_idle_max_entries_ = max_entries ? max_entries : 1u;
+@@ -1577,6 +1647,8 @@ public:
+     std::shared_ptr<NmMaliComputePipeline> get_yflip_inplace_u8_pso(std::string &err);
+     std::shared_ptr<NmMaliComputePipeline> get_rot_2d_u32_pso(std::string &err);
+     std::shared_ptr<NmUploadedShaderBo> get_empty_depth_only_fs(std::string &err);
++    std::shared_ptr<NmMaliRenderPipeline> get_blit_tex2d_pso(uint32_t color_format, std::string &err);
++    std::shared_ptr<NmMaliSampler> get_blit_point_sampler(std::string &err);
+     uint64_t rotated_gpu_blits() const { return rotated_gpu_blits_.load(std::memory_order_relaxed); }
+     void note_rotated_gpu_blit() { rotated_gpu_blits_.fetch_add(1u, std::memory_order_relaxed); }
+     bool get_or_compile_blend_shader(uint32_t color_format,
+@@ -1664,7 +1736,9 @@ public:
+     uint64_t ensure_tiler_heap_desc_bo();
+ 
+     /* Device-shared GPU-only TLS & WLS scratch BOs (shared across queues, zero CPU mmap, refcounted across in-flight CBs). */
+-    std::shared_ptr<NmGpuScratchBo> acquire_tls_scratch_bo(uint64_t required_bytes);
++    std::shared_ptr<NmGpuScratchBo> acquire_tls_scratch_bo(uint64_t required_bytes,
++                                                           uint64_t per_core_bytes = 0u,
++                                                           uint32_t core_id_range = 0u);
+     std::shared_ptr<NmGpuScratchBo> acquire_wls_scratch_bo(uint64_t required_bytes);
+ 
+     /* Resource-level synchronization for -[MTLResource waitUntilComplete] (QuartzCore wait_for_surface)
+@@ -1774,6 +1848,10 @@ private:
+     std::shared_ptr<NmMaliComputePipeline> yflip_inplace_u8_;
+     std::shared_ptr<NmMaliComputePipeline> rot_2d_u32_;
+     std::shared_ptr<NmUploadedShaderBo> empty_depth_only_fs_;
++    std::shared_ptr<NmMaliFunction> blit_fs_tri_vs_fn_;
++    std::shared_ptr<NmMaliFunction> blit_tex2d_fs_fn_;
++    std::unordered_map<uint32_t, std::shared_ptr<NmMaliRenderPipeline>> blit_tex2d_psos_;
++    std::shared_ptr<NmMaliSampler> blit_point_sampler_;
+ 
+     std::atomic<uint64_t> next_fence_id_{1u};
+     std::atomic<uint64_t> next_scanout_cmd_id_{0u};
+@@ -1825,6 +1903,9 @@ private:
+     std::mutex scratch_bo_mu_;
+     std::shared_ptr<NmGpuScratchBo> tls_scratch_bo_;
+     std::shared_ptr<NmGpuScratchBo> wls_scratch_bo_;
++    uint64_t max_cached_scratch_bytes_ = 512ULL << 20; /* overridable per process role */
++    uint64_t last_tls_use_ns_ = 0u;
++    uint64_t last_wls_use_ns_ = 0u;
+ 
+     mutable std::mutex bindless_mu_;
+     NmGpuAllocation bindless_pool_bo_{};
+diff --git a/runtime/include/nm_mali_xring_backend.hpp b/runtime/include/nm_mali_xring_backend.hpp
+index 4f9009f..3ee153b 100644
+--- a/runtime/include/nm_mali_xring_backend.hpp
++++ b/runtime/include/nm_mali_xring_backend.hpp
+@@ -83,7 +83,7 @@ public:
+             transport_.close();
+             return false;
+         }
+-        if (!transport_.create_tiler_heap(2u * 1024u * 1024u, 8u, 16u)) {
++        if (!transport_.create_tiler_heap(tiler_chunk_bytes_, tiler_init_chunks_, tiler_max_chunks_)) {
+             err = "XringMaliTransport::create_tiler_heap failed";
+             transport_.close();
+             return false;
+@@ -92,6 +92,31 @@ public:
+         return true;
+     }
+ 
++    void configure_memory_budget(uint32_t tiler_chunk_bytes,
++                                 uint32_t tiler_init_chunks,
++                                 uint32_t tiler_max_chunks,
++                                 uint64_t small_pool_max_bytes,
++                                 size_t small_pool_max_entries,
++                                 uint64_t large_pool_max_bytes,
++                                 size_t large_pool_max_entries) {
++        std::lock_guard<std::mutex> lk(bo_mu_);
++        if (tiler_chunk_bytes >= 128u * 1024u) tiler_chunk_bytes_ = tiler_chunk_bytes;
++        if (tiler_init_chunks >= 2u) tiler_init_chunks_ = tiler_init_chunks;
++        if (tiler_max_chunks >= tiler_init_chunks_) tiler_max_chunks_ = tiler_max_chunks;
++        small_pool_max_bytes_ = small_pool_max_bytes;
++        small_pool_max_entries_ = small_pool_max_entries;
++        large_pool_max_bytes_ = large_pool_max_bytes;
++        large_pool_max_entries_ = large_pool_max_entries;
++    }
++
++    void drain_pools() {
++        std::lock_guard<std::mutex> lk(bo_mu_);
++        if (!opened_.load(std::memory_order_acquire)) return;
++        if (bo_pool_entries_ > 0u || !large_bo_pool_.empty()) {
++            drain_pool_locked();
++        }
++    }
++
+     void shutdown() {
+         std::scoped_lock lk(bo_mu_, submit_mu_);
+         if (!opened_) return;
+@@ -219,6 +244,31 @@ public:
+         return true;
+     }
+ 
++    bool alloc_bo_tls_sparse(uint64_t per_core_bytes, uint32_t core_id_range,
++                             uint64_t /*align*/, NmGpuAllocation &out) override {
++        const uint64_t tw0 = now_us();
++        std::lock_guard<std::mutex> lk(bo_mu_);
++        const uint64_t t0 = now_us();
++        prof_lock_wait_us_.fetch_add(t0 - tw0, std::memory_order_relaxed);
++        if (!opened_.load(std::memory_order_acquire)) return false;
++        ios::XringMaliBo xbo{};
++        bool ok = transport_.alloc_tls_bo_sparse(per_core_bytes, core_id_range, xbo);
++        if (!ok && (bo_pool_entries_ > 0u || !large_bo_pool_.empty())) {
++            drain_pool_locked();
++            ok = transport_.alloc_tls_bo_sparse(per_core_bytes, core_id_range, xbo);
++        }
++        prof_alloc_cnt_.fetch_add(1u, std::memory_order_relaxed);
++        prof_alloc_us_.fetch_add(now_us() - t0, std::memory_order_relaxed);
++        if (!ok) {
++            return false;
++        }
++        out = NmGpuAllocation{
++            xbo.handle, xbo.gpu_va, nullptr,
++            xbo.bytes, false, false, false
++        };
++        return true;
++    }
++
+     std::string last_alloc_error() const override {
+         std::lock_guard<std::mutex> lk(bo_mu_);
+         return transport_.last_error();
+@@ -255,11 +305,12 @@ public:
+         const uint64_t t0 = now_us();
+         prof_lock_wait_us_.fetch_add(t0 - tw0, std::memory_order_relaxed);
+         if (!opened_.load(std::memory_order_acquire) || bo.handle == 0u) return;
+-        if (!bo.executable && !bo.host_imported && !bo.external && bo.cpu_ptr != nullptr &&
++        if (small_pool_max_entries_ > 0u && small_pool_max_bytes_ > 0u &&
++            !bo.executable && !bo.host_imported && !bo.external && bo.cpu_ptr != nullptr &&
+             bo.size_bytes >= kPoolMinBytes && bo.size_bytes <= kPoolMaxBoBytes &&
+             (bo.size_bytes & (bo.size_bytes - 1u)) == 0u) {
+             while (bo_pool_entries_ > 0u &&
+-                   (bo_pool_entries_ >= kPoolMaxEntries || bo_pool_bytes_ + bo.size_bytes > kPoolMaxTotalBytes)) {
++                   (bo_pool_entries_ >= small_pool_max_entries_ || bo_pool_bytes_ + bo.size_bytes > small_pool_max_bytes_)) {
+                 /* Evict largest idle bucket first under byte pressure, or oldest non-empty bucket */
+                 bool evicted = false;
+                 for (int bi = int(kPoolBucketCount) - 1; bi >= 0; --bi) {
+@@ -276,7 +327,7 @@ public:
+                 }
+                 if (!evicted) break;
+             }
+-            if (bo_pool_entries_ < kPoolMaxEntries && bo_pool_bytes_ + bo.size_bytes <= kPoolMaxTotalBytes) {
++            if (bo_pool_entries_ < small_pool_max_entries_ && bo_pool_bytes_ + bo.size_bytes <= small_pool_max_bytes_) {
+                 const uint32_t bidx = bucket_index_for(bo.size_bytes);
+                 bo_buckets_[bidx].push_back(bo);
+                 bo_pool_entries_++;
+@@ -286,18 +337,19 @@ public:
+                 return;
+             }
+         }
+-        if (!bo.executable && !bo.host_imported && !bo.external && bo.cpu_ptr != nullptr &&
++        if (large_pool_max_entries_ > 0u && large_pool_max_bytes_ > 0u &&
++            !bo.executable && !bo.host_imported && !bo.external && bo.cpu_ptr != nullptr &&
+             bo.size_bytes > kPoolMaxBoBytes && bo.size_bytes <= kLargePoolMaxBoBytes) {
+             while (!large_bo_pool_.empty() &&
+-                   (large_bo_pool_.size() >= kLargePoolMaxEntries ||
+-                    large_pool_bytes_ + bo.size_bytes > kLargePoolMaxTotalBytes)) {
++                   (large_bo_pool_.size() >= large_pool_max_entries_ ||
++                    large_pool_bytes_ + bo.size_bytes > large_pool_max_bytes_)) {
+                 const NmGpuAllocation evict = large_bo_pool_.front();
+                 large_bo_pool_.erase(large_bo_pool_.begin());
+                 large_pool_bytes_ -= evict.size_bytes;
+                 (void)transport_.free_bo(evict.handle);
+             }
+-            if (large_bo_pool_.size() < kLargePoolMaxEntries &&
+-                large_pool_bytes_ + bo.size_bytes <= kLargePoolMaxTotalBytes) {
++            if (large_bo_pool_.size() < large_pool_max_entries_ &&
++                large_pool_bytes_ + bo.size_bytes <= large_pool_max_bytes_) {
+                 large_bo_pool_.push_back(bo);
+                 large_pool_bytes_ += bo.size_bytes;
+                 prof_free_cnt_.fetch_add(1u, std::memory_order_relaxed);
+@@ -393,6 +445,47 @@ public:
+         return true;
+     }
+ 
++    bool supports_async_batch() const override {
++        static const bool enabled = []() {
++            const char *e = std::getenv("NM_MALI_DISABLE_ASYNC_PIPE");
++            return !(e && e[0] == '1');
++        }();
++        return enabled && opened_.load(std::memory_order_acquire);
++    }
++
++    bool submit_batch_async(const NmMaliGpuArena & /*arena*/, const NmMaliCsfBatchOut &batch,
++                            uint64_t &out_fence, std::string &err) override {
++        const uint64_t tw0 = now_us();
++        std::lock_guard<std::mutex> lk(submit_mu_);
++        const uint64_t t0 = now_us();
++        prof_lock_wait_us_.fetch_add(t0 - tw0, std::memory_order_relaxed);
++        if (!opened_.load(std::memory_order_acquire)) { err = "XringMaliLiveBackend: device not open"; return false; }
++        uint32_t state = 0u;
++        const bool ok = transport_.submit_async(0u, batch.cs_gpu_va, batch.cs_bytes, out_fence, state);
++        prof_sub_cnt_.fetch_add(1u, std::memory_order_relaxed);
++        if (!ok) {
++            err = "XringMaliLiveBackend: unified batch submit_async failed (state=" + std::to_string(state) + ")";
++            return false;
++        }
++        return true;
++    }
++
++    bool wait_batch_fence(uint64_t fence, uint64_t timeout_ns,
++                          uint32_t &out_group_state, std::string &err) override {
++        if (!opened_.load(std::memory_order_acquire)) { err = "XringMaliLiveBackend: device not open"; return false; }
++        const uint64_t t0 = now_us();
++        const bool ok = transport_.wait_fence(0u, fence, timeout_ns, out_group_state);
++        const uint64_t dt = now_us() - t0;
++        prof_sub_wall_us_.fetch_add(dt, std::memory_order_relaxed);
++        prof_sub_exec_us_.fetch_add(dt, std::memory_order_relaxed);
++        if (!ok) {
++            err = "XringMaliLiveBackend: unified batch wait_fence failed (fence=" + std::to_string(fence) +
++                  ", state=" + std::to_string(out_group_state) + ")";
++            return false;
++        }
++        return true;
++    }
++
+     bool submit_compute(const NmMaliGpuArena & /*arena*/, const NmMaliCsfStreamOut &cs, std::string &err) override {
+         const uint64_t tw0 = now_us();
+         std::lock_guard<std::mutex> lk(submit_mu_);
+@@ -490,6 +583,13 @@ private:
+     static constexpr uint64_t kLargePoolMaxBoBytes    = 48ULL * 1024ULL * 1024ULL;
+     static constexpr uint64_t kLargePoolMaxTotalBytes = 160ULL * 1024ULL * 1024ULL;
+     static constexpr size_t   kLargePoolMaxEntries    = 12u;
++    uint32_t tiler_chunk_bytes_       = 2u * 1024u * 1024u;
++    uint32_t tiler_init_chunks_       = 8u;
++    uint32_t tiler_max_chunks_        = 16u;
++    uint64_t small_pool_max_bytes_    = kPoolMaxTotalBytes;
++    size_t   small_pool_max_entries_  = kPoolMaxEntries;
++    uint64_t large_pool_max_bytes_    = kLargePoolMaxTotalBytes;
++    size_t   large_pool_max_entries_  = kLargePoolMaxEntries;
+     std::array<std::vector<NmGpuAllocation>, kPoolBucketCount> bo_buckets_;
+     size_t bo_pool_entries_ = 0u;
+     uint64_t bo_pool_bytes_ = 0u;
+diff --git a/runtime/include/nm_mali_ycbcr.hpp b/runtime/include/nm_mali_ycbcr.hpp
+index 59539dd..23cf559 100644
+--- a/runtime/include/nm_mali_ycbcr.hpp
++++ b/runtime/include/nm_mali_ycbcr.hpp
+@@ -467,6 +467,57 @@ inline void nm_mali_ycbcr_convert_rows_8bit(const NmYcbcrLockedPlanes &src,
+     }
+ }
+ 
++inline const uint16_t *nm_mali_srgb10_to_f16_lut() noexcept {
++    static uint16_t s_lut[1025];
++    static bool s_inited = false;
++    if (!s_inited) {
++        for (uint32_t i = 0u; i <= 1024u; ++i) {
++            const float v = static_cast<float>(i) * (1.0f / 1024.0f);
++            s_lut[i] = nm_mali_f32_to_f16(nm_mali_srgb_to_linear(v));
++        }
++        s_inited = true;
++    }
++    return s_lut;
++}
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++inline void nm_mali_ycbcr10_store_4px_neon(float32x4_t r,
++                                           float32x4_t g,
++                                           float32x4_t b,
++                                           bool sw_srgb_eotf,
++                                           const uint16_t *lut,
++                                           uint8_t *dst) noexcept {
++    const float32x4_t z0 = vdupq_n_f32(0.0f);
++    const float32x4_t o1 = vdupq_n_f32(1.0f);
++    r = vminq_f32(vmaxq_f32(r, z0), o1);
++    g = vminq_f32(vmaxq_f32(g, z0), o1);
++    b = vminq_f32(vmaxq_f32(b, z0), o1);
++    if (!sw_srgb_eotf) {
++        const float32x4_t s1023 = vdupq_n_f32(1023.0f);
++        const uint32x4_t r10 = vcvtnq_u32_f32(vmulq_f32(r, s1023));
++        const uint32x4_t g10 = vcvtnq_u32_f32(vmulq_f32(g, s1023));
++        const uint32x4_t b10 = vcvtnq_u32_f32(vmulq_f32(b, s1023));
++        const uint32x4_t packed = vorrq_u32(
++            vorrq_u32(r10, vshlq_n_u32(g10, 10)),
++            vorrq_u32(vshlq_n_u32(b10, 20), vdupq_n_u32(3u << 30u)));
++        vst1q_u32(reinterpret_cast<uint32_t *>(dst), packed);
++    } else {
++        const float32x4_t s1024 = vdupq_n_f32(1024.0f);
++        alignas(16) uint32_t ri[4], gi[4], bi[4];
++        vst1q_u32(ri, vcvtnq_u32_f32(vmulq_f32(r, s1024)));
++        vst1q_u32(gi, vcvtnq_u32_f32(vmulq_f32(g, s1024)));
++        vst1q_u32(bi, vcvtnq_u32_f32(vmulq_f32(b, s1024)));
++        uint16_t *out16 = reinterpret_cast<uint16_t *>(dst);
++        for (int i = 0; i < 4; ++i) {
++            out16[i * 4 + 0] = lut[ri[i]];
++            out16[i * 4 + 1] = lut[gi[i]];
++            out16[i * 4 + 2] = lut[bi[i]];
++            out16[i * 4 + 3] = 0x3C00u; /* 1.0h */
++        }
++    }
++}
++#endif
++
+ inline void nm_mali_ycbcr_convert_rows_10bit(const NmYcbcrLockedPlanes &src,
+                                              uint8_t *dst_base,
+                                              uint32_t dst_row_stride_bytes,
+@@ -482,16 +533,103 @@ inline void nm_mali_ycbcr_convert_rows_10bit(const NmYcbcrLockedPlanes &src,
+                                              float c_inv,
+                                              uint32_t y_begin,
+                                              uint32_t y_end) noexcept {
+-    alignas(64) uint8_t stack_row[16384];
++    alignas(64) uint8_t stack_row[32768];
++    alignas(64) uint8_t stack_row2[32768];
+     const size_t dst_bpp = sw_srgb_eotf ? 8u : 4u;
+     const size_t row_bytes = size_t(eff_w) * dst_bpp;
+-    std::vector<uint8_t> heap_row;
++    std::vector<uint8_t> heap_row, heap_row2;
+     uint8_t *row_buf = stack_row;
++    uint8_t *row_buf2 = stack_row2;
+     if (row_bytes > sizeof(stack_row)) {
+         heap_row.resize(row_bytes);
+         row_buf = heap_row.data();
+     }
+-    for (uint32_t y = y_begin; y < y_end; ++y) {
++    const uint16_t *srgb_lut = sw_srgb_eotf ? nm_mali_srgb10_to_f16_lut() : nullptr;
++
++    uint32_t y = y_begin;
++#if defined(__aarch64__) && defined(__ARM_NEON)
++    const float32x4_t v_yoff = vdupq_n_f32(y_off);
++    const float32x4_t v_yinv = vdupq_n_f32(y_inv);
++    const float32x4_t v_c512 = vdupq_n_f32(512.0f);
++    const float32x4_t v_cinv = vdupq_n_f32(c_inv);
++    const float32x4_t v_rcr  = vdupq_n_f32(fc.r_cr);
++    const float32x4_t v_gcb  = vdupq_n_f32(fc.g_cb);
++    const float32x4_t v_gcr  = vdupq_n_f32(fc.g_cr);
++    const float32x4_t v_bcb  = vdupq_n_f32(fc.b_cb);
++
++    if (sub_x && sub_y && (y_begin & 1u) == 0u && y_end >= y_begin + 2u) {
++        if (row_bytes > sizeof(stack_row2)) {
++            heap_row2.resize(row_bytes);
++            row_buf2 = heap_row2.data();
++        }
++        for (; y + 1u < y_end; y += 2u) {
++            const uint32_t cy = std::min(y >> 1u, ch - 1u);
++            const uint16_t *y_top = reinterpret_cast<const uint16_t *>(src.plane0 + size_t(y) * src.plane0_bpr);
++            const uint16_t *y_bot = reinterpret_cast<const uint16_t *>(src.plane0 + size_t(y + 1u) * src.plane0_bpr);
++            const uint16_t *uv_row = reinterpret_cast<const uint16_t *>(src.plane1 + size_t(cy) * src.plane1_bpr);
++            uint8_t *dst_top = dst_base + size_t(y) * dst_row_stride_bytes;
++            uint8_t *dst_bot = dst_base + size_t(y + 1u) * dst_row_stride_bytes;
++            uint32_t x = 0u;
++            for (; x + 8u <= eff_w && ((x >> 1u) + 4u) <= cw; x += 8u) {
++                const uint16x8_t yt = vshrq_n_u16(vld1q_u16(y_top + x), 6);
++                const uint16x8_t yb = vshrq_n_u16(vld1q_u16(y_bot + x), 6);
++                const uint16x4x2_t uv = vld2_u16(uv_row + size_t(x));
++                const uint16x4_t cb4 = vshr_n_u16(uv.val[0], 6);
++                const uint16x4_t cr4 = vshr_n_u16(uv.val[1], 6);
++                const float32x4_t cbf = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(cb4)), v_c512), v_cinv);
++                const float32x4_t crf = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(cr4)), v_c512), v_cinv);
++                const float32x4_t dr4 = vmulq_f32(v_rcr, crf);
++                const float32x4_t dg4 = vfmaq_f32(vmulq_f32(v_gcb, cbf), v_gcr, crf);
++                const float32x4_t db4 = vmulq_f32(v_bcb, cbf);
++
++                const float32x4_t dr_lo = vzip1q_f32(dr4, dr4);
++                const float32x4_t dr_hi = vzip2q_f32(dr4, dr4);
++                const float32x4_t dg_lo = vzip1q_f32(dg4, dg4);
++                const float32x4_t dg_hi = vzip2q_f32(dg4, dg4);
++                const float32x4_t db_lo = vzip1q_f32(db4, db4);
++                const float32x4_t db_hi = vzip2q_f32(db4, db4);
++
++                const float32x4_t yt_lo = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(yt))), v_yoff), v_yinv);
++                const float32x4_t yt_hi = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(yt))), v_yoff), v_yinv);
++                const float32x4_t yb_lo = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(yb))), v_yoff), v_yinv);
++                const float32x4_t yb_hi = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(yb))), v_yoff), v_yinv);
++
++                nm_mali_ycbcr10_store_4px_neon(vaddq_f32(yt_lo, dr_lo), vsubq_f32(yt_lo, dg_lo), vaddq_f32(yt_lo, db_lo),
++                                               sw_srgb_eotf, srgb_lut, row_buf + size_t(x) * dst_bpp);
++                nm_mali_ycbcr10_store_4px_neon(vaddq_f32(yt_hi, dr_hi), vsubq_f32(yt_hi, dg_hi), vaddq_f32(yt_hi, db_hi),
++                                               sw_srgb_eotf, srgb_lut, row_buf + size_t(x + 4u) * dst_bpp);
++                nm_mali_ycbcr10_store_4px_neon(vaddq_f32(yb_lo, dr_lo), vsubq_f32(yb_lo, dg_lo), vaddq_f32(yb_lo, db_lo),
++                                               sw_srgb_eotf, srgb_lut, row_buf2 + size_t(x) * dst_bpp);
++                nm_mali_ycbcr10_store_4px_neon(vaddq_f32(yb_hi, dr_hi), vsubq_f32(yb_hi, dg_hi), vaddq_f32(yb_hi, db_hi),
++                                               sw_srgb_eotf, srgb_lut, row_buf2 + size_t(x + 4u) * dst_bpp);
++            }
++            for (; x < eff_w; ++x) {
++                const uint32_t cx = std::min(x >> 1u, cw - 1u);
++                const float cbn = (static_cast<float>(uv_row[size_t(cx) * 2u] >> 6u) - 512.0f) * c_inv;
++                const float crn = (static_cast<float>(uv_row[size_t(cx) * 2u + 1u] >> 6u) - 512.0f) * c_inv;
++                const float dr = fc.r_cr * crn, dg = fc.g_cb * cbn + fc.g_cr * crn, db = fc.b_cb * cbn;
++                const float yn0 = (static_cast<float>(y_top[x] >> 6u) - y_off) * y_inv;
++                const float yn1 = (static_cast<float>(y_bot[x] >> 6u) - y_off) * y_inv;
++                const float r0 = std::clamp(yn0 + dr, 0.0f, 1.0f), g0 = std::clamp(yn0 - dg, 0.0f, 1.0f), b0 = std::clamp(yn0 + db, 0.0f, 1.0f);
++                const float r1 = std::clamp(yn1 + dr, 0.0f, 1.0f), g1 = std::clamp(yn1 - dg, 0.0f, 1.0f), b1 = std::clamp(yn1 + db, 0.0f, 1.0f);
++                if (sw_srgb_eotf) {
++                    uint16_t p0[4] = { srgb_lut[static_cast<uint32_t>(r0 * 1024.0f + 0.5f)], srgb_lut[static_cast<uint32_t>(g0 * 1024.0f + 0.5f)], srgb_lut[static_cast<uint32_t>(b0 * 1024.0f + 0.5f)], 0x3C00u };
++                    uint16_t p1[4] = { srgb_lut[static_cast<uint32_t>(r1 * 1024.0f + 0.5f)], srgb_lut[static_cast<uint32_t>(g1 * 1024.0f + 0.5f)], srgb_lut[static_cast<uint32_t>(b1 * 1024.0f + 0.5f)], 0x3C00u };
++                    std::memcpy(row_buf + size_t(x) * 8u, p0, 8u);
++                    std::memcpy(row_buf2 + size_t(x) * 8u, p1, 8u);
++                } else {
++                    const uint32_t pk0 = (static_cast<uint32_t>(r0 * 1023.0f + 0.5f) & 0x3FFu) | ((static_cast<uint32_t>(g0 * 1023.0f + 0.5f) & 0x3FFu) << 10u) | ((static_cast<uint32_t>(b0 * 1023.0f + 0.5f) & 0x3FFu) << 20u) | (3u << 30u);
++                    const uint32_t pk1 = (static_cast<uint32_t>(r1 * 1023.0f + 0.5f) & 0x3FFu) | ((static_cast<uint32_t>(g1 * 1023.0f + 0.5f) & 0x3FFu) << 10u) | ((static_cast<uint32_t>(b1 * 1023.0f + 0.5f) & 0x3FFu) << 20u) | (3u << 30u);
++                    std::memcpy(row_buf + size_t(x) * 4u, &pk0, 4u);
++                    std::memcpy(row_buf2 + size_t(x) * 4u, &pk1, 4u);
++                }
++            }
++            std::memcpy(dst_top, row_buf, row_bytes);
++            std::memcpy(dst_bot, row_buf2, row_bytes);
++        }
++    }
++#endif
++    for (; y < y_end; ++y) {
+         const uint32_t cy = std::min(sub_y ? (y >> 1u) : y, ch - 1u);
+         const uint8_t *y_row = src.plane0 + size_t(y) * src.plane0_bpr;
+         const uint8_t *uv_row = src.plane1 + size_t(cy) * src.plane1_bpr;
+@@ -505,21 +643,21 @@ inline void nm_mali_ycbcr_convert_rows_10bit(const NmYcbcrLockedPlanes &src,
+             const float yn = (static_cast<float>(raw_y >> 6u) - y_off) * y_inv;
+             const float cbn = (static_cast<float>(raw_cb >> 6u) - 512.0f) * c_inv;
+             const float crn = (static_cast<float>(raw_cr >> 6u) - 512.0f) * c_inv;
+-            float r = std::clamp(yn + fc.r_cr * crn, 0.0f, 1.0f);
+-            float g = std::clamp(yn - fc.g_cb * cbn - fc.g_cr * crn, 0.0f, 1.0f);
+-            float b = std::clamp(yn + fc.b_cb * cbn, 0.0f, 1.0f);
++            const float r = std::clamp(yn + fc.r_cr * crn, 0.0f, 1.0f);
++            const float g = std::clamp(yn - fc.g_cb * cbn - fc.g_cr * crn, 0.0f, 1.0f);
++            const float b = std::clamp(yn + fc.b_cb * cbn, 0.0f, 1.0f);
+             if (sw_srgb_eotf) {
+                 uint16_t px[4] = {
+-                    nm_mali_f32_to_f16(nm_mali_srgb_to_linear(r)),
+-                    nm_mali_f32_to_f16(nm_mali_srgb_to_linear(g)),
+-                    nm_mali_f32_to_f16(nm_mali_srgb_to_linear(b)),
++                    srgb_lut[static_cast<uint32_t>(r * 1024.0f + 0.5f)],
++                    srgb_lut[static_cast<uint32_t>(g * 1024.0f + 0.5f)],
++                    srgb_lut[static_cast<uint32_t>(b * 1024.0f + 0.5f)],
+                     0x3C00u, /* 1.0h */
+                 };
+                 std::memcpy(row_buf + size_t(x) * 8u, px, 8u);
+             } else {
+-                const uint32_t r10 = static_cast<uint32_t>(std::lround(r * 1023.0f)) & 0x3FFu;
+-                const uint32_t g10 = static_cast<uint32_t>(std::lround(g * 1023.0f)) & 0x3FFu;
+-                const uint32_t b10 = static_cast<uint32_t>(std::lround(b * 1023.0f)) & 0x3FFu;
++                const uint32_t r10 = static_cast<uint32_t>(r * 1023.0f + 0.5f) & 0x3FFu;
++                const uint32_t g10 = static_cast<uint32_t>(g * 1023.0f + 0.5f) & 0x3FFu;
++                const uint32_t b10 = static_cast<uint32_t>(b * 1023.0f + 0.5f) & 0x3FFu;
+                 const uint32_t packed = r10 | (g10 << 10u) | (b10 << 20u) | (3u << 30u);
+                 std::memcpy(row_buf + size_t(x) * 4u, &packed, 4u);
+             }
+@@ -582,8 +720,11 @@ inline bool nm_mali_ycbcr_convert_2plane_ex(const NmYcbcrFormatSpec &spec,
+     const bool sub_y = (spec.subsampling == NmYcbcrSubsampling::Sub420);
+     const uint32_t eff_w = std::min(width, src.plane0_w);
+     const uint32_t eff_h = std::min(height, src.plane0_h);
+-    static constexpr uint64_t kParallelMinPixels = 524288ULL; /* >= 0.5 MP -> 4-way stripe */
+-    const uint32_t stripes = (allow_parallel && uint64_t(eff_w) * eff_h >= kParallelMinPixels && eff_h >= 64u) ? 4u : 1u;
++    static constexpr uint64_t kParallelMinPixels = 524288ULL; /* >= 0.5 MP -> 4-way, >= 4 MP (4K) -> 6-way */
++    const uint64_t total_px = uint64_t(eff_w) * eff_h;
++    const uint32_t stripes = (!allow_parallel || total_px < kParallelMinPixels || eff_h < 64u)
++                                 ? 1u
++                                 : (total_px >= 4000000ULL ? 6u : 4u);
+ 
+     if (spec.bit_depth == NmYcbcrBitDepth::Bits8) {
+         if (uint64_t(src.plane0_bpr) < uint64_t(eff_w) ||
+diff --git a/runtime/src/nm_mali_runtime.cpp b/runtime/src/nm_mali_runtime.cpp
+index 6858d52..5a38f8c 100644
+--- a/runtime/src/nm_mali_runtime.cpp
++++ b/runtime/src/nm_mali_runtime.cpp
+@@ -105,6 +105,24 @@ inline void push_unique_alias(NmSmallHandleSet<uint64_t, 32u> &s, uint64_t a) {
+     if (a != 0u) (void)s.insert(a);
+ }
+ 
++inline void collect_host_buf_aliases(const std::vector<std::shared_ptr<NmMaliBuffer>> &bufs,
++                                     const std::vector<std::shared_ptr<NmMaliTexture>> &texs,
++                                     NmSmallHandleSet<uint64_t, 32u> &dst) {
++    for (const auto &b : bufs) {
++        if (b && b->is_host_imported() && b->allocation().cpu_ptr) {
++            push_unique_alias(dst, reinterpret_cast<uint64_t>(b->allocation().cpu_ptr));
++        }
++    }
++    for (const auto &t : texs) {
++        if (t) {
++            const auto &bb = t->backing_buffer();
++            if (bb && bb->is_host_imported() && bb->allocation().cpu_ptr) {
++                push_unique_alias(dst, reinterpret_cast<uint64_t>(bb->allocation().cpu_ptr));
++            }
++        }
++    }
++}
++
+ [[maybe_unused]] void push_unique_alias(std::vector<uint64_t> &vec, uint64_t alias) {
+     if (alias == 0u) return;
+     if (std::find(vec.begin(), vec.end(), alias) == vec.end()) {
+@@ -425,6 +443,9 @@ std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture(const NmTextureDescriptor
+     if (desc.storage_mode == NmStorageMode::Memoryless) {
+         return dev_->new_texture(desc, err);
+     }
++    /* Boot 124: Never allocate AFBC inside MTLHeap — heap_texture_size() computes linear size
++     * and recycled/aliased heap memory has stale AFBC headers that corrupt 16x16 tiles! */
++    desc.allow_afbc = false;
+ 
+     if (should_use_afbc(desc)) {
+         NmMaliCsfImageLayoutEx ex{};
+@@ -3115,8 +3136,141 @@ bool resolve_tex_plane(const NmMaliTexture &tex, NmBlitAspect aspect,
+     return out_va != 0u && (out_bpp == 1u || out_bpp == 2u || out_bpp == 4u || out_bpp == 8u || out_bpp == 16u);
+ }
+ 
++
++uint32_t afbc_blit_linear_format(uint32_t fmt) {
++    switch (fmt) {
++    case NM_MALI_CSF_FMT_BGRA8_SRGB: return NM_MALI_CSF_FMT_BGRA8_UNORM;
++    case NM_MALI_CSF_FMT_RGBA8_SRGB: return NM_MALI_CSF_FMT_RGBA8_UNORM;
++    case NM_MALI_CSF_FMT_BGRA8_UNORM:
++    case NM_MALI_CSF_FMT_RGBA8_UNORM:
++    case NM_MALI_CSF_FMT_RGBA16_FLOAT:
++    case NM_MALI_CSF_FMT_RGB10A2_UNORM:
++    case NM_MALI_CSF_FMT_R8_UNORM:
++    case NM_MALI_CSF_FMT_RG8_UNORM:
++    case NM_MALI_CSF_FMT_R16_FLOAT:
++    case NM_MALI_CSF_FMT_RG16_FLOAT:
++    case NM_MALI_CSF_FMT_RGBA32_FLOAT:
++        return fmt;
++    default:
++        return NM_MALI_CSF_FMT_NONE;
++    }
++}
++
+ } // namespace
+ 
++bool NmMaliBlitEncoder::blit_tex2d_via_render_pass(std::shared_ptr<NmMaliTexture> src,
++                                                   uint32_t src_x, uint32_t src_y,
++                                                   uint32_t src_level, uint32_t src_slice,
++                                                   std::shared_ptr<NmMaliTexture> dst,
++                                                   uint32_t dst_x, uint32_t dst_y,
++                                                   uint32_t dst_level, uint32_t dst_slice,
++                                                   uint32_t width, uint32_t height) {
++    if (ended_ || !src || !dst || width == 0u || height == 0u) return false;
++    if (src->is_memoryless() || dst->is_memoryless() ||
++        src->sample_count() != 1u || dst->sample_count() != 1u ||
++        nm_mali_csf_format_is_compressed(src->format()) ||
++        nm_mali_csf_format_is_compressed(dst->format())) {
++        return false;
++    }
++    if (src_level >= src->mipmap_level_count() || src_slice >= src->array_length() ||
++        dst_level >= dst->mipmap_level_count() || dst_slice >= dst->array_length()) {
++        return false;
++    }
++    const uint32_t smw = std::max(1u, src->width() >> src_level);
++    const uint32_t smh = std::max(1u, src->height() >> src_level);
++    const uint32_t dmw = std::max(1u, dst->width() >> dst_level);
++    const uint32_t dmh = std::max(1u, dst->height() >> dst_level);
++    if (src_x + width > smw || src_y + height > smh ||
++        dst_x + width > dmw || dst_y + height > dmh) {
++        return false;
++    }
++    const uint32_t lin_src = afbc_blit_linear_format(src->format());
++    const uint32_t lin_dst = afbc_blit_linear_format(dst->format());
++    if (lin_src == NM_MALI_CSF_FMT_NONE || lin_dst == NM_MALI_CSF_FMT_NONE) return false;
++
++    /* Avoid simultaneous read/write hazard on self-copy to same subresource by bouncing through linear staging. */
++    if (src.get() == dst.get() && src_level == dst_level && src_slice == dst_slice) {
++        NmTextureDescriptor sd{};
++        sd.width = width;
++        sd.height = height;
++        sd.format = lin_dst;
++        sd.tex_dim = NM_MALI_CSF_TEX_2D;
++        sd.storage_mode = NmStorageMode::Private;
++        sd.render_target = true;
++        sd.shader_read = true;
++        sd.allow_afbc = false;
++        std::string serr;
++        auto staging = cb_.device()->new_texture(sd, serr);
++        if (!staging) return false;
++        return blit_tex2d_via_render_pass(src, src_x, src_y, src_level, src_slice,
++                                          staging, 0u, 0u, 0u, 0u, width, height) &&
++               blit_tex2d_via_render_pass(staging, 0u, 0u, 0u, 0u,
++                                          dst, dst_x, dst_y, dst_level, dst_slice, width, height);
++    }
++
++    std::string err;
++    auto pso = cb_.device()->get_blit_tex2d_pso(lin_dst, err);
++    auto smp = cb_.device()->get_blit_point_sampler(err);
++    if (!pso || !smp) return false;
++
++    static constexpr uint8_t kIdentSwizzle[4] = {
++        NM_MALI_CSF_SWIZZLE_R, NM_MALI_CSF_SWIZZLE_G, NM_MALI_CSF_SWIZZLE_B, NM_MALI_CSF_SWIZZLE_A
++    };
++
++    /* Create single-level/slice identity-swizzle linear-format view of src for exact texel sampling. */
++    std::shared_ptr<NmMaliTexture> src_view = src;
++    if (src->format() != lin_src || src->has_swizzle() ||
++        src->tex_dim() != NM_MALI_CSF_TEX_2D ||
++        src_level != 0u || src_slice != 0u ||
++        src->mipmap_level_count() > 1u || src->array_length() > 1u) {
++        src_view = src->new_texture_view(lin_src, NM_MALI_CSF_TEX_2D,
++                                         src_level, 1u, src_slice, 1u, err,
++                                         true, kIdentSwizzle);
++        if (!src_view) return false;
++    }
++
++    std::shared_ptr<NmMaliTexture> dst_view = dst;
++    if (dst->format() != lin_dst || dst->has_swizzle()) {
++        dst_view = dst->new_texture_view(lin_dst, dst->tex_dim(),
++                                         0u, dst->mipmap_level_count(),
++                                         0u, dst->array_length(), err,
++                                         true, kIdentSwizzle);
++        if (!dst_view) return false;
++    }
++
++    const bool full_dst = (dst_x == 0u && dst_y == 0u && width == dmw && height == dmh);
++    NmRenderPassDescriptor rp{};
++    NmRenderPassColorDesc ca{};
++    ca.texture = dst_view;
++    ca.level = dst_level;
++    ca.slice = dst_slice;
++    ca.clear_enable = false;
++    ca.load_existing = !full_dst;
++    ca.store_enable = true;
++    rp.colors.push_back(std::move(ca));
++    rp.enable_hsr_prepass = false;
++
++    blit_kernels::NmBlitTex2DPointParams prm{
++        static_cast<float>(src_x) - static_cast<float>(dst_x),
++        static_cast<float>(src_y) - static_cast<float>(dst_y),
++        1.0f / static_cast<float>(smw),
++        1.0f / static_cast<float>(smh)
++    };
++
++    NmMaliRenderEncoder enc(cb_, std::move(rp));
++    enc.set_pipeline(std::move(pso));
++    enc.set_cull_mode(false, false, false);
++    enc.set_viewport(static_cast<float>(dst_x), static_cast<float>(dst_y),
++                     static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f);
++    enc.set_scissor_rect(dst_x, dst_y, width, height);
++    enc.set_fragment_texture(std::move(src_view), 0u);
++    enc.set_fragment_sampler(std::move(smp), 0u);
++    enc.set_fragment_bytes(&prm, sizeof(prm), 0u);
++    enc.draw_primitives(NM_MALI_CSF_PRIM_TRIANGLES, 0u, 3u, 1u, 0u);
++    enc.end_encoding();
++    return true;
++}
++
+ bool NmMaliBlitEncoder::copy_from_buffer_to_texture(std::shared_ptr<NmMaliBuffer> src, uint64_t src_offset,
+                                                     uint32_t src_bytes_per_row,
+                                                     std::shared_ptr<NmMaliTexture> dst,
+@@ -3125,6 +3279,29 @@ bool NmMaliBlitEncoder::copy_from_buffer_to_texture(std::shared_ptr<NmMaliBuffer
+                                                     NmBlitAspect aspect,
+                                                     uint32_t dst_level, uint32_t dst_slice) {
+     if (ended_ || !src || !dst || width == 0u || height == 0u) return false;
++    if (aspect == NmBlitAspect::Color && dst->is_afbc()) {
++        const uint32_t lin_fmt = afbc_blit_linear_format(dst->format());
++        if (lin_fmt == NM_MALI_CSF_FMT_NONE) return false;
++        NmTextureDescriptor sd{};
++        sd.width = width;
++        sd.height = height;
++        sd.format = lin_fmt;
++        sd.tex_dim = NM_MALI_CSF_TEX_2D;
++        sd.storage_mode = NmStorageMode::Private;
++        sd.render_target = false;
++        sd.shader_read = true;
++        sd.allow_afbc = false;
++        std::string serr;
++        auto staging = cb_.device()->new_texture(sd, serr);
++        if (!staging) return false;
++        if (!copy_from_buffer_to_texture(src, src_offset, src_bytes_per_row,
++                                         staging, 0u, 0u, width, height,
++                                         NmBlitAspect::Color, 0u, 0u)) {
++            return false;
++        }
++        return blit_tex2d_via_render_pass(staging, 0u, 0u, 0u, 0u,
++                                          dst, dst_x, dst_y, dst_level, dst_slice, width, height);
++    }
+     uint64_t dst_va = 0u; uint32_t dst_stride_B = 0u, bpp = 0u, mip_w = 0u, mip_h = 0u;
+     if (!resolve_tex_plane(*dst, aspect, dst_level, dst_slice, dst_va, dst_stride_B, bpp, mip_w, mip_h)) return false;
+     if (dst_x + width > mip_w || dst_y + height > mip_h) return false;
+@@ -3183,6 +3360,29 @@ bool NmMaliBlitEncoder::copy_from_texture_to_buffer(std::shared_ptr<NmMaliTextur
+                                                     NmBlitAspect aspect,
+                                                     uint32_t src_level, uint32_t src_slice) {
+     if (ended_ || !src || !dst || width == 0u || height == 0u) return false;
++    if (aspect == NmBlitAspect::Color && src->is_afbc()) {
++        const uint32_t lin_fmt = afbc_blit_linear_format(src->format());
++        if (lin_fmt == NM_MALI_CSF_FMT_NONE) return false;
++        NmTextureDescriptor sd{};
++        sd.width = width;
++        sd.height = height;
++        sd.format = lin_fmt;
++        sd.tex_dim = NM_MALI_CSF_TEX_2D;
++        sd.storage_mode = NmStorageMode::Private;
++        sd.render_target = true;
++        sd.shader_read = false;
++        sd.allow_afbc = false;
++        std::string serr;
++        auto staging = cb_.device()->new_texture(sd, serr);
++        if (!staging) return false;
++        if (!blit_tex2d_via_render_pass(src, src_x, src_y, src_level, src_slice,
++                                        staging, 0u, 0u, 0u, 0u, width, height)) {
++            return false;
++        }
++        return copy_from_texture_to_buffer(staging, 0u, 0u, width, height,
++                                           dst, dst_offset, dst_bytes_per_row,
++                                           NmBlitAspect::Color, 0u, 0u);
++    }
+     uint64_t src_va = 0u; uint32_t src_stride_B = 0u, bpp = 0u, mip_w = 0u, mip_h = 0u;
+     if (!resolve_tex_plane(*src, aspect, src_level, src_slice, src_va, src_stride_B, bpp, mip_w, mip_h)) return false;
+     if (src_x + width > mip_w || src_y + height > mip_h) return false;
+@@ -3237,6 +3437,10 @@ bool NmMaliBlitEncoder::copy_from_texture_to_texture(std::shared_ptr<NmMaliTextu
+                                                      uint32_t src_level, uint32_t src_slice,
+                                                      uint32_t dst_level, uint32_t dst_slice) {
+     if (ended_ || !src || !dst || width == 0u || height == 0u) return false;
++    if (aspect == NmBlitAspect::Color && (src->is_afbc() || dst->is_afbc())) {
++        return blit_tex2d_via_render_pass(src, src_x, src_y, src_level, src_slice,
++                                          dst, dst_x, dst_y, dst_level, dst_slice, width, height);
++    }
+     uint64_t src_va = 0u, dst_va = 0u;
+     uint32_t src_stride_B = 0u, dst_stride_B = 0u, src_bpp = 0u, dst_bpp = 0u;
+     uint32_t smw = 0u, smh = 0u, dmw = 0u, dmh = 0u;
+@@ -3818,10 +4022,16 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+     size_t cur_seg_draws = 0u;
+     size_t cur_seg_ops = 0u;
+     bool has_any_render = false;
++    bool has_any_gpu_op = false;
++    bool has_event_op = false;
++    bool has_indirect_op = false;
++    bool has_cpu_shadow_io = false;
++    bool has_visibility_query = false;
+     uint32_t max_tls_thread_bytes = 0u;
+     uint64_t max_wls_bytes = 0u;
+     for (const auto &op : ops_) {
+         if (op.kind == RecordedOp::Kind::EventOp) {
++            has_event_op = true;
+             max_seg_draws = std::max(max_seg_draws, cur_seg_draws);
+             max_seg_ops = std::max(max_seg_ops, cur_seg_ops);
+             cur_seg_draws = 0u;
+@@ -3830,6 +4040,14 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+         }
+         cur_seg_ops++;
+         if (op.kind == RecordedOp::Kind::Compute) {
++            has_any_gpu_op = true;
++            if (op.compute.is_indirect) has_indirect_op = true;
++            for (const auto &t : op.compute.shadow_reads) {
++                if (t && !t->has_gpu_rot_backing()) has_cpu_shadow_io = true;
++            }
++            for (const auto &t : op.compute.shadow_writes) {
++                if (t && !t->has_gpu_rot_backing()) has_cpu_shadow_io = true;
++            }
+             if (op.compute.pso && op.compute.pso->cs) {
+                 const auto &sdesc = op.compute.pso->cs->desc;
+                 max_tls_thread_bytes = std::max(max_tls_thread_bytes, sdesc.tls_size_bytes);
+@@ -3850,7 +4068,20 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                 if (t && t->is_scanout()) push_unique_alias(scanout_aliases, t->host_alias_va());
+             }
+         } else if (op.kind == RecordedOp::Kind::RenderPass) {
+-            if (!op.render_pass.draws.empty() || pass_has_clear_or_resolve(op.render_pass.pass)) has_any_render = true;
++            if (!op.render_pass.draws.empty() || pass_has_clear_or_resolve(op.render_pass.pass)) {
++                has_any_render = true;
++                has_any_gpu_op = true;
++            }
++            if (op.render_pass.pass.visibility_result_buffer) has_visibility_query = true;
++            for (const auto &t : op.render_pass.shadow_reads) {
++                if (t && !t->has_gpu_rot_backing()) has_cpu_shadow_io = true;
++            }
++            for (const auto &t : op.render_pass.shadow_writes) {
++                if (t && !t->has_gpu_rot_backing()) has_cpu_shadow_io = true;
++            }
++            for (const auto &d : op.render_pass.draws) {
++                if (d.is_indirect) has_indirect_op = true;
++            }
+             for (const auto &ca : op.render_pass.pass.colors) {
+                 if (ca.y_invert || ca.resolve_y_invert) cur_seg_ops += 2u;
+                 if (ca.texture && ca.texture->has_gpu_rot_backing()) cur_seg_ops += 2u;
+@@ -3892,10 +4123,15 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+         ~TempBoGuard() { if (bo.handle) be.free_bo(bo); }
+     };
+     if (max_tls_thread_bytes > 0u) {
++        const uint32_t core_range = hw.core_id_range ? hw.core_id_range : (hw.core_count > 27u ? hw.core_count : 27u);
+         const uint64_t req_tls_bytes = align_up_u64(
+             nm_mali_csf_calc_tls_bytes(&hw, max_tls_thread_bytes), 4096u);
++        const uint64_t per_core_tls_bytes =
++            (core_range > 0u && (req_tls_bytes % core_range) == 0u)
++                ? (req_tls_bytes / core_range)
++                : 0u;
+         if (req_tls_bytes > 0u) {
+-            tls_scratch_ref = dev_->acquire_tls_scratch_bo(req_tls_bytes);
++            tls_scratch_ref = dev_->acquire_tls_scratch_bo(req_tls_bytes, per_core_tls_bytes, core_range);
+             if (tls_scratch_ref && tls_scratch_ref->bo.gpu_va != 0u) {
+                 tls_gpu_va = tls_scratch_ref->bo.gpu_va;
+             }
+@@ -3969,10 +4205,36 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+     const uint64_t arena_bytes = std::max<uint64_t>(
+         2u * 1024u * 1024u,
+         align_up_u64(1024u * 1024u + uint64_t(max_seg_draws) * 8192u + uint64_t(max_seg_ops) * 16384u, 4096u));
++    const bool can_async_pipe =
++        (q_locked != nullptr) && use_batch_chain && be.supports_async_batch() &&
++        has_any_gpu_op && !has_event_op && !has_indirect_op && !has_cpu_shadow_io && !has_visibility_query;
++
++    struct AsyncSlotGuard {
++        NmMaliQueueState *q = nullptr;
++        uint32_t slot = 0u;
++        bool active = false;
++        void release() {
++            if (active && q) {
++                active = false;
++                q->release_arena_slot(slot);
++            }
++        }
++        ~AsyncSlotGuard() { release(); }
++    } async_slot_guard{};
++
+     NmGpuAllocation temp_arena_bo{};
+     TempBoGuard temp_arena_guard{be, temp_arena_bo};
+     NmGpuAllocation *arena_bo_ptr = nullptr;
+-    if (q_locked) {
++    if (can_async_pipe) {
++        uint32_t slot = 0u;
++        arena_bo_ptr = q_locked->acquire_arena_slot_on_worker(arena_bytes, slot);
++        if (arena_bo_ptr) {
++            async_slot_guard.q = q_locked.get();
++            async_slot_guard.slot = slot;
++            async_slot_guard.active = true;
++        }
++    } else if (q_locked) {
++        q_locked->drain_in_flight_on_worker();
+         arena_bo_ptr = q_locked->ensure_arena_bo_on_worker(arena_bytes);
+     } else if (dev_->alloc_bo_uninit_with_oom_retry(arena_bytes, 4096u, temp_arena_bo)) {
+         arena_bo_ptr = &temp_arena_bo;
+@@ -4794,6 +5056,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                             push_unique_alias(dirty_aliases, t->host_alias_va());
+                         }
+                     }
++                    collect_host_buf_aliases(c.keep_bufs, c.keep_texs, dirty_aliases);
+ 
+                     if (ws.cs_bufs_used >= ws.cs_bufs_pool.size()) ws.cs_bufs_pool.emplace_back();
+                     auto &cs_buf_slot = ws.cs_bufs_pool[ws.cs_bufs_used++];
+@@ -4891,6 +5154,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                             push_unique_alias(dirty_aliases, t->host_alias_va());
+                         }
+                     }
++                    collect_host_buf_aliases(r.keep_bufs, r.keep_texs, dirty_aliases);
+                     if (r.pass.visibility_result_buffer) {
+                         const auto &oq_buf = r.pass.visibility_result_buffer;
+                         (void)oq_buf->sync_cpu_to_gpu(0u, oq_buf->allocation().size_bytes);
+@@ -5014,6 +5278,9 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+             if (batch_ops.empty()) continue;
+ 
+             if (!dirty_aliases.empty()) {
++                if (can_async_pipe && q_locked->has_in_flight_written_overlap(dirty_aliases.data(), dirty_aliases.size())) {
++                    q_locked->drain_in_flight_on_worker(async_slot_guard.active ? async_slot_guard.slot : NmMaliQueueState::kArenaSlots);
++                }
+                 const uint64_t ts0 = now_us_steady();
+                 (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
+                 cb_backend_sub_us += (now_us_steady() - ts0);
+@@ -5035,6 +5302,69 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                 return;
+             }
+             flush_arena_to_gpu();
++
++            if (can_async_pipe) {
++                uint64_t async_fence = 0u;
++                const uint64_t ts0 = now_us_steady();
++                const bool sub_ok = be.submit_batch_async(arena, bout, async_fence, run_err);
++                cb_backend_sub_us += (now_us_steady() - ts0);
++                if (!sub_ok) {
++                    finish_with_status(NmCommandBufferStatus::Error, "batch_sub_async: " + run_err);
++                    return;
++                }
++
++                NmMaliQueueState::PendingBatchCompletion item{};
++                item.cb = shared_from_this();
++                item.tls_ref = std::move(tls_scratch_ref);
++                item.wls_ref = std::move(wls_scratch_ref);
++                item.fence = async_fence;
++                item.arena_slot = async_slot_guard.slot;
++                async_slot_guard.active = false;
++                item.scanout_cmd_id = scanout_guard.cmd_id;
++                item.scanout_active = scanout_guard.active;
++                scanout_guard.active = false;
++                const uint64_t total_cpu = now_us_steady() - cb_exec_t0;
++                item.cpu_us = (total_cpu > cb_backend_sub_us) ? (total_cpu - cb_backend_sub_us) : 0u;
++
++                NmSmallHandleSet<uint64_t, 32u> wa;
++                for (size_t s = seg_begin; s < seg_end; ++s) {
++                    auto &op = ops_[s];
++                    if (op.kind == RecordedOp::Kind::Compute) {
++                        for (auto &t : op.compute.iosurface_writes) {
++                            if (t) {
++                                item.iosurface_writes.push_back(t);
++                                push_unique_alias(wa, t->host_alias_va());
++                            }
++                        }
++                        collect_host_buf_aliases(op.compute.keep_bufs, op.compute.keep_texs, wa);
++                    } else {
++                        for (auto &t : op.render_pass.iosurface_writes) {
++                            if (t) {
++                                item.iosurface_writes.push_back(t);
++                                push_unique_alias(wa, t->host_alias_va());
++                            }
++                        }
++                        collect_host_buf_aliases(op.render_pass.keep_bufs, op.render_pass.keep_texs, wa);
++                    }
++                }
++                if (!wa.empty()) {
++                    item.written_aliases.assign(wa.data(), wa.data() + wa.size());
++                }
++                item.op_notes = op_notes;
++                item.batch_op_count = static_cast<uint32_t>(batch_ops.size());
++                item.intra_flush_count = bout.intra_flush_count;
++                item.dedup_desc_hits = bout.dedup_desc_hits;
++                item.srt_dedup_hits = bout.srt_dedup_hits;
++                item.fau_dedup_hits = bout.fau_dedup_hits;
++                item.baked_desc_hits = bout.baked_desc_hits;
++                item.partial_bbox_pass_count = bout.partial_bbox_pass_count;
++                item.partial_bbox_tiles_saved = bout.partial_bbox_tiles_saved;
++                item.hsr_pass_count = bout.hsr_pass_count;
++
++                q_locked->enqueue_completion_on_worker(std::move(item));
++                return;
++            }
++
+             {
+                 const uint64_t ts0 = now_us_steady();
+                 const bool sub_ok = be.submit_batch(arena, bout, run_err);
+@@ -5059,6 +5389,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                             push_unique_alias(written_aliases, t->host_alias_va());
+                         }
+                     }
++                    collect_host_buf_aliases(op.compute.keep_bufs, op.compute.keep_texs, written_aliases);
+                 } else {
+                     for (auto &t : op.render_pass.shadow_writes) {
+                         if (t && !t->has_gpu_rot_backing()) t->sync_shadow_out();
+@@ -5070,6 +5401,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                             push_unique_alias(written_aliases, t->host_alias_va());
+                         }
+                     }
++                    collect_host_buf_aliases(op.render_pass.keep_bufs, op.render_pass.keep_texs, written_aliases);
+                     if (op.render_pass.pass.visibility_result_buffer) {
+                         const auto &oq_buf = op.render_pass.pass.visibility_result_buffer;
+                         (void)oq_buf->sync_gpu_to_cpu(0u, oq_buf->allocation().size_bytes);
+@@ -5145,6 +5477,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                         push_unique_alias(dirty_aliases, t->host_alias_va());
+                     }
+                 }
++                collect_host_buf_aliases(c.keep_bufs, c.keep_texs, dirty_aliases);
+                 if (!dirty_aliases.empty()) {
+                     (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
+                 }
+@@ -5195,6 +5528,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                         push_unique_alias(written_aliases, t->host_alias_va());
+                     }
+                 }
++                collect_host_buf_aliases(c.keep_bufs, c.keep_texs, written_aliases);
+                 if (!written_aliases.empty()) {
+                     (void)be.sync_written_aliases(written_aliases.data(), static_cast<uint32_t>(written_aliases.size()));
+                 }
+@@ -5248,6 +5582,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                         }
+                     }
+                 }
++                collect_host_buf_aliases(r.keep_bufs, r.keep_texs, dirty_aliases);
+                 if (!dirty_aliases.empty()) {
+                     (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
+                 }
+@@ -5375,6 +5710,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                         push_unique_alias(written_aliases, t->host_alias_va());
+                     }
+                 }
++                collect_host_buf_aliases(r.keep_bufs, r.keep_texs, written_aliases);
+                 if (!written_aliases.empty()) {
+                     (void)be.sync_written_aliases(written_aliases.data(), static_cast<uint32_t>(written_aliases.size()));
+                 }
+@@ -5412,7 +5748,9 @@ NmMaliQueueState::~NmMaliQueueState() {
+         if (wls_bo.handle) { be.free_bo(wls_bo); wls_bo = {}; }
+         if (geom_buf_bo.handle) { be.free_bo(geom_buf_bo); geom_buf_bo = {}; }
+         if (sample_pos_bo.handle) { be.free_bo(sample_pos_bo); sample_pos_bo = {}; }
+-        if (arena_bo.handle) { be.free_bo(arena_bo); arena_bo = {}; }
++        for (uint32_t i = 0u; i < kArenaSlots; ++i) {
++            if (arena_bos[i].handle) { be.free_bo(arena_bos[i]); arena_bos[i] = {}; }
++        }
+         arena_shadow_buf.clear();
+         arena_shadow_buf.shrink_to_fit();
+     }
+@@ -5485,22 +5823,171 @@ uint64_t NmMaliQueueState::ensure_wls_bo_on_worker(uint64_t required_bytes) {
+ 
+ NmGpuAllocation *NmMaliQueueState::ensure_arena_bo_on_worker(uint64_t required_bytes) {
+     if (required_bytes == 0u || !dev) return nullptr;
+-    if (arena_bo.handle && arena_bo.size_bytes >= required_bytes) {
+-        return &arena_bo;
++    NmGpuAllocation &bo = arena_bos[0];
++    if (bo.handle && bo.size_bytes >= required_bytes) {
++        return &bo;
+     }
+     INmMaliBackend &be = dev->backend();
+-    if (arena_bo.handle) {
+-        be.free_bo(arena_bo);
+-        arena_bo = {};
++    if (bo.handle) {
++        be.free_bo(bo);
++        bo = {};
+     }
+-    if (!dev->alloc_bo_uninit_with_oom_retry(required_bytes, 4096u, arena_bo)) {
+-        arena_bo = {};
++    if (!dev->alloc_bo_uninit_with_oom_retry(required_bytes, 4096u, bo)) {
++        bo = {};
+         return nullptr;
+     }
+-    if (arena_shadow_buf.size() < arena_bo.size_bytes) {
+-        arena_shadow_buf.resize(static_cast<size_t>(arena_bo.size_bytes));
++    if (arena_shadow_buf.size() < bo.size_bytes) {
++        arena_shadow_buf.resize(static_cast<size_t>(bo.size_bytes));
+     }
+-    return &arena_bo;
++    return &bo;
++}
++
++NmGpuAllocation *NmMaliQueueState::acquire_arena_slot_on_worker(uint64_t required_bytes, uint32_t &out_slot) {
++    if (required_bytes == 0u || !dev) return nullptr;
++    const uint32_t slot = next_arena_slot % kArenaSlots;
++    {
++        std::unique_lock<std::mutex> lk(comp_mu);
++        comp_cv.wait(lk, [&]() { return !arena_slot_busy[slot]; });
++        arena_slot_busy[slot] = true;
++    }
++    next_arena_slot = (slot + 1u) % kArenaSlots;
++    NmGpuAllocation &bo = arena_bos[slot];
++    if (!bo.handle || bo.size_bytes < required_bytes) {
++        INmMaliBackend &be = dev->backend();
++        if (bo.handle) {
++            be.free_bo(bo);
++            bo = {};
++        }
++        if (!dev->alloc_bo_uninit_with_oom_retry(required_bytes, 4096u, bo)) {
++            bo = {};
++            release_arena_slot(slot);
++            return nullptr;
++        }
++    }
++    if (arena_shadow_buf.size() < bo.size_bytes) {
++        arena_shadow_buf.resize(static_cast<size_t>(bo.size_bytes));
++    }
++    out_slot = slot;
++    return &bo;
++}
++
++void NmMaliQueueState::release_arena_slot(uint32_t slot) {
++    if (slot >= kArenaSlots) return;
++    {
++        std::lock_guard<std::mutex> lk(comp_mu);
++        arena_slot_busy[slot] = false;
++    }
++    comp_cv.notify_all();
++}
++
++void NmMaliQueueState::drain_in_flight_on_worker(uint32_t exclude_slot) {
++    std::unique_lock<std::mutex> lk(comp_mu);
++    comp_cv.wait(lk, [&]() {
++        if (!pending_completions.empty()) return false;
++        for (uint32_t i = 0u; i < kArenaSlots; ++i) {
++            if (i != exclude_slot && arena_slot_busy[i]) return false;
++        }
++        return true;
++    });
++}
++
++bool NmMaliQueueState::has_in_flight_written_overlap(const uint64_t *aliases, size_t count) {
++    if (!aliases || count == 0u) return false;
++    std::lock_guard<std::mutex> lk(comp_mu);
++    for (const auto &item : pending_completions) {
++        for (uint64_t wa : item.written_aliases) {
++            for (size_t i = 0u; i < count; ++i) {
++                if (aliases[i] == wa) return true;
++            }
++        }
++    }
++    return false;
++}
++
++void NmMaliQueueState::enqueue_completion_on_worker(PendingBatchCompletion item) {
++    {
++        std::lock_guard<std::mutex> lk(comp_mu);
++        if (!comp_started) {
++            comp_started = true;
++            auto st = shared_from_this();
++            comp_worker = std::thread([st = std::move(st)]() {
++                INmMaliBackend &be = st->dev->backend();
++                for (;;) {
++                    PendingBatchCompletion *curPtr = nullptr;
++                    {
++                        std::unique_lock<std::mutex> ulk(st->comp_mu);
++                        st->comp_cv.wait(ulk, [&]() {
++                            return st->comp_stop || !st->pending_completions.empty();
++                        });
++                        if (st->pending_completions.empty()) {
++                            if (st->comp_stop) return;
++                            continue;
++                        }
++                        /* Keep front item in pending_completions while GPU runs so written_aliases
++                         * remain visible to has_in_flight_written_overlap(). std::deque guarantees
++                         * push_back() never invalidates references/pointers to existing elements. */
++                        curPtr = &st->pending_completions.front();
++                    }
++                    PendingBatchCompletion &cur = *curPtr;
++
++                    uint32_t grp_state = 0u;
++                    std::string wait_err;
++                    const bool ok = be.wait_batch_fence(cur.fence, 5000000000ULL, grp_state, wait_err);
++                    if (ok) {
++                        for (auto &t : cur.iosurface_writes) {
++                            if (!t) continue;
++                            if (t->has_gpu_rot_backing()) t->mark_gpu_rot_written();
++                            else t->mark_gpu_wrote_iosurface();
++                        }
++                        if (!cur.written_aliases.empty()) {
++                            (void)be.sync_written_aliases(cur.written_aliases.data(),
++                                                          static_cast<uint32_t>(cur.written_aliases.size()));
++                        }
++                    }
++                    if (cur.scanout_active && cur.scanout_cmd_id != 0u) {
++                        (void)be.scanout_write_end(cur.scanout_cmd_id, ok);
++                    }
++                    if (ok) {
++                        uint32_t hsr_left = cur.hsr_pass_count;
++                        for (const auto &n : cur.op_notes) {
++                            if (n.is_compute) {
++                                st->dev->note_submit_compute(n.is_blit, n.is_ds_blit);
++                            } else {
++                                bool hsr_act = (n.hsr_req && hsr_left > 0u);
++                                if (hsr_act) --hsr_left;
++                                st->dev->note_submit_render(n.no_att, n.draws, n.indexed, hsr_act);
++                                if (n.msaa_resolve) st->dev->note_msaa_resolve_pass();
++                            }
++                        }
++                        st->dev->note_hw_batch(cur.batch_op_count, cur.intra_flush_count, cur.dedup_desc_hits,
++                                               cur.srt_dedup_hits, cur.fau_dedup_hits, cur.baked_desc_hits,
++                                               cur.partial_bbox_pass_count, cur.partial_bbox_tiles_saved);
++                        st->dev->note_cb_cpu_us(cur.cpu_us);
++                    }
++
++                    std::shared_ptr<NmMaliCommandBuffer> done_cb;
++                    const uint32_t done_slot = cur.arena_slot;
++                    {
++                        std::lock_guard<std::mutex> ulk(st->comp_mu);
++                        done_cb = std::move(st->pending_completions.front().cb);
++                        st->pending_completions.pop_front();
++                        if (done_slot < kArenaSlots) {
++                            st->arena_slot_busy[done_slot] = false;
++                        }
++                    }
++                    st->comp_cv.notify_all();
++
++                    if (done_cb) {
++                        done_cb->finish_with_status(
++                            ok ? NmCommandBufferStatus::Completed : NmCommandBufferStatus::Error,
++                            ok ? "" : ("batch_wait_async: " + wait_err));
++                    }
++                }
++            });
++        }
++        pending_completions.push_back(std::move(item));
++    }
++    comp_cv.notify_all();
+ }
+ 
+ uint64_t NmMaliQueueState::reserve_slot(const std::shared_ptr<NmMaliCommandBuffer> &cb) {
+@@ -5628,6 +6115,20 @@ NmMaliCommandQueue::~NmMaliCommandQueue() {
+             to_join.join();
+         }
+     }
++    std::thread comp_to_join;
++    {
++        std::lock_guard<std::mutex> lk(state_->comp_mu);
++        state_->comp_stop = true;
++        comp_to_join = std::move(state_->comp_worker);
++    }
++    state_->comp_cv.notify_all();
++    if (comp_to_join.joinable()) {
++        if (comp_to_join.get_id() == std::this_thread::get_id()) {
++            comp_to_join.detach();
++        } else {
++            comp_to_join.join();
++        }
++    }
+ }
+ 
+ std::shared_ptr<NmMaliCommandBuffer> NmMaliCommandQueue::new_command_buffer() {
+@@ -5912,19 +6413,67 @@ uint64_t NmMaliDevice::ensure_tiler_heap_desc_bo() {
+     return out_va;
+ }
+ 
+-std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_tls_scratch_bo(uint64_t required_bytes) {
++static uint64_t nm_scratch_now_ns() {
++    return static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++
++void NmMaliDevice::purge_idle_scratch_bos() {
++    std::shared_ptr<NmGpuScratchBo> drop_tls;
++    std::shared_ptr<NmGpuScratchBo> drop_wls;
++    {
++        std::lock_guard<std::mutex> lk(scratch_bo_mu_);
++        if (tls_scratch_bo_ && tls_scratch_bo_.use_count() == 1) {
++            drop_tls = std::move(tls_scratch_bo_);
++        }
++        if (wls_scratch_bo_ && wls_scratch_bo_.use_count() == 1) {
++            drop_wls = std::move(wls_scratch_bo_);
++        }
++    }
++}
++
++void NmMaliDevice::purge_idle_large_scratch_bos(uint64_t min_bytes, uint64_t idle_ns) {
++    std::shared_ptr<NmGpuScratchBo> drop_tls;
++    std::shared_ptr<NmGpuScratchBo> drop_wls;
++    const uint64_t now = nm_scratch_now_ns();
++    {
++        std::lock_guard<std::mutex> lk(scratch_bo_mu_);
++        if (tls_scratch_bo_ && tls_scratch_bo_.use_count() == 1 &&
++            tls_scratch_bo_->bo.size_bytes >= min_bytes &&
++            now >= last_tls_use_ns_ && (now - last_tls_use_ns_) >= idle_ns) {
++            drop_tls = std::move(tls_scratch_bo_);
++        }
++        if (wls_scratch_bo_ && wls_scratch_bo_.use_count() == 1 &&
++            wls_scratch_bo_->bo.size_bytes >= min_bytes &&
++            now >= last_wls_use_ns_ && (now - last_wls_use_ns_) >= idle_ns) {
++            drop_wls = std::move(wls_scratch_bo_);
++        }
++    }
++}
++
++std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_tls_scratch_bo(uint64_t required_bytes,
++                                                                     uint64_t per_core_bytes,
++                                                                     uint32_t core_id_range) {
+     if (required_bytes == 0u || !backend_) return nullptr;
+     std::lock_guard<std::mutex> lk(scratch_bo_mu_);
++    last_tls_use_ns_ = nm_scratch_now_ns();
+     if (tls_scratch_bo_ && tls_scratch_bo_->bo.handle != 0u &&
+         tls_scratch_bo_->bo.size_bytes >= required_bytes) {
+         return tls_scratch_bo_;
+     }
++    auto do_alloc = [&](NmGpuAllocation &out_bo) -> bool {
++        if (per_core_bytes > 0u && core_id_range > 0u) {
++            return alloc_bo_tls_sparse_with_oom_retry(per_core_bytes, core_id_range, 4096u, out_bo);
++        }
++        return alloc_bo_gpu_only_with_oom_retry(required_bytes, 4096u, out_bo);
++    };
+     NmGpuAllocation bo{};
+-    if (!alloc_bo_gpu_only_with_oom_retry(required_bytes, 4096u, bo)) {
++    if (!do_alloc(bo)) {
+         /* If growing failed due to transient pressure, drop the old smaller BO first and retry once. */
+         if (tls_scratch_bo_ && tls_scratch_bo_.use_count() == 1) {
+             tls_scratch_bo_.reset();
+-            if (!alloc_bo_gpu_only_with_oom_retry(required_bytes, 4096u, bo)) {
++            if (!do_alloc(bo)) {
+                 return nullptr;
+             }
+         } else {
+@@ -5934,13 +6483,18 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_tls_scratch_bo(uint64_t re
+     auto holder = std::make_shared<NmGpuScratchBo>();
+     holder->backend = backend_;
+     holder->bo = bo;
+-    tls_scratch_bo_ = holder;
++    /* Only retain small scratch BOs persistently across idle periods; huge Mali G925 TLS
++     * allocations (64-448 MiB) are freed automatically when the owning command buffer completes! */
++    if (bo.size_bytes <= max_cached_scratch_bytes_) {
++        tls_scratch_bo_ = holder;
++    }
+     return holder;
+ }
+ 
+ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_wls_scratch_bo(uint64_t required_bytes) {
+     if (required_bytes == 0u || !backend_) return nullptr;
+     std::lock_guard<std::mutex> lk(scratch_bo_mu_);
++    last_wls_use_ns_ = nm_scratch_now_ns();
+     if (wls_scratch_bo_ && wls_scratch_bo_->bo.handle != 0u &&
+         wls_scratch_bo_->bo.size_bytes >= required_bytes) {
+         return wls_scratch_bo_;
+@@ -5959,7 +6513,9 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_wls_scratch_bo(uint64_t re
+     auto holder = std::make_shared<NmGpuScratchBo>();
+     holder->backend = backend_;
+     holder->bo = bo;
+-    wls_scratch_bo_ = holder;
++    if (bo.size_bytes <= max_cached_scratch_bytes_) {
++        wls_scratch_bo_ = holder;
++    }
+     return holder;
+ }
+ 
+@@ -6198,11 +6754,10 @@ std::shared_ptr<NmMaliBuffer> NmMaliDevice::new_buffer_no_copy(void *host_ptr, u
+     const uint64_t import_bytes = align_up_u64(page_off + length, 4096u);
+ 
+     NmGpuAllocation bo{};
+-    if (backend_->import_host_bo(reinterpret_cast<void *>(page_base), import_bytes, read_only, bo)) {
+-        if (read_only && backend_->backend_handles_iosurface_pre_sync()) {
+-            const uint64_t alias = static_cast<uint64_t>(page_base);
+-            (void)backend_->sync_dirty_aliases(&alias, 1u);
+-        } else {
++    const bool explicit_sync = backend_->backend_handles_iosurface_pre_sync();
++    if (backend_->import_host_bo_ex(reinterpret_cast<void *>(page_base), import_bytes, read_only,
++                                    explicit_sync, bo)) {
++        if (!explicit_sync) {
+             (void)backend_->sync_cpu_to_gpu(bo, page_off, length);
+         }
+         return std::make_shared<NmMaliBuffer>(shared_from_this(), bo, length, page_off, nullptr, std::move(deallocator));
+@@ -6248,7 +6803,7 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture(const NmTextureDescript
+                                               1u, 1u, 1u, NM_MALI_CSF_TILING_AFBC_16X16, &ex) == NM_MALI_CSF_OK) {
+             uint64_t bytes = align_up_u64(ex.total_bytes, 4096u);
+             NmGpuAllocation bo{};
+-            if (!backend_->alloc_bo(bytes, 4096u, false, bo)) {
++            if (!alloc_bo_with_oom_retry(bytes, 4096u, false, bo)) {
+                 err = "newTexture(AFBC): failed to allocate AFBC BO";
+                 return nullptr;
+             }
+@@ -6426,6 +6981,16 @@ bool NmMaliDevice::alloc_bo_gpu_only_with_oom_retry(uint64_t size, uint64_t alig
+     return false;
+ }
+ 
++bool NmMaliDevice::alloc_bo_tls_sparse_with_oom_retry(uint64_t per_core_bytes, uint32_t core_id_range,
++                                                      uint64_t align, NmGpuAllocation &out) {
++    if (!backend_) return false;
++    if (backend_->alloc_bo_tls_sparse(per_core_bytes, core_id_range, align, out)) return true;
++    if (purge_idle_iosurface_bo_cache()) {
++        if (backend_->alloc_bo_tls_sparse(per_core_bytes, core_id_range, align, out)) return true;
++    }
++    return false;
++}
++
+ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture_from_ycbcr_iosurface(
+     const NmYcbcrFormatSpec &ycbcr_spec,
+     NmYcbcrMatrix matrix,
+@@ -7593,6 +8158,66 @@ std::shared_ptr<NmUploadedShaderBo> NmMaliDevice::get_empty_depth_only_fs(std::s
+     return empty_depth_only_fs_;
+ }
+ 
++std::shared_ptr<NmMaliSampler> NmMaliDevice::get_blit_point_sampler(std::string &err) {
++    (void)err;
++    std::lock_guard<std::mutex> lk(blit_mu_);
++    if (!blit_point_sampler_) {
++        NmSamplerDescriptor sd{};
++        sd.linear_filter = false;
++        sd.clamp_to_edge = true;
++        sd.normalized_coords = true;
++        sd.use_extended = true;
++        sd.mag_filter = 0u; /* nearest */
++        sd.min_filter = 0u; /* nearest */
++        sd.mip_filter = 0u; /* none */
++        sd.address_s = 1u;  /* clamp_to_edge */
++        sd.address_t = 1u;
++        sd.address_r = 1u;
++        sd.compare_func = 8u; /* none */
++        sd.max_anisotropy = 1u;
++        sd.lod_min = 0.0f;
++        sd.lod_max = 0.0f;
++        blit_point_sampler_ = new_sampler(sd);
++    }
++    return blit_point_sampler_;
++}
++
++std::shared_ptr<NmMaliRenderPipeline> NmMaliDevice::get_blit_tex2d_pso(uint32_t color_format, std::string &err) {
++    std::lock_guard<std::mutex> lk(blit_mu_);
++    auto it = blit_tex2d_psos_.find(color_format);
++    if (it != blit_tex2d_psos_.end() && it->second) {
++        return it->second;
++    }
++    if (!blit_fs_tri_vs_fn_) {
++        auto built = blit_kernels::build_vs_blit_fullscreen_tri();
++        auto lib = new_library_with_prebuilt({{std::move(built.mod), std::move(built.ep)}});
++        auto fn = lib->new_function("nm_vs_blit_fullscreen_tri", err);
++        if (!fn) return nullptr;
++        fn->library = lib;
++        blit_fs_tri_vs_fn_ = std::move(fn);
++    }
++    if (!blit_tex2d_fs_fn_) {
++        auto built = blit_kernels::build_fs_blit_tex2d_point();
++        auto lib = new_library_with_prebuilt({{std::move(built.mod), std::move(built.ep)}});
++        auto fn = lib->new_function("nm_fs_blit_tex2d_point", err);
++        if (!fn) return nullptr;
++        fn->library = lib;
++        blit_tex2d_fs_fn_ = std::move(fn);
++    }
++    NmRenderPipelineDescriptor rpd{};
++    rpd.vertex_fn = blit_fs_tri_vs_fn_;
++    rpd.fragment_fn = blit_tex2d_fs_fn_;
++    rpd.color_count = 1u;
++    rpd.color_formats[0] = color_format;
++    rpd.color_blends[0] = {};
++    rpd.color_blends[0].color_write_mask = 0xFu;
++    auto pso = new_render_pipeline(rpd, NmMaliCompileOptions{}, err);
++    if (pso) {
++        blit_tex2d_psos_[color_format] = pso;
++    }
++    return pso;
++}
++
+ std::shared_ptr<NmMaliRenderPipeline> NmMaliDevice::new_render_pipeline(
+     const NmRenderPipelineDescriptor &desc,
+     const NmMaliCompileOptions &opts,

@@ -1,0 +1,11 @@
+# Xiaomi Pad 7 Ultra (jinghu / XRING O1) XNU patches on top of arch + macos-27.3.
+# Note: arch + macos-27.3 already upstream AFF2/16-CPU, timebase-hz=24000000, CCIDX, SSBS, CRYPTO, and idle perf.
+05-xring-o1-pmap-wc-and-sh-inner.patch
+01-violin-ramoops-console-psci.patch
+02-jinghu-source-storage-runtime.patch
+03-jinghu-io-map-alloc-size.patch
+04-jinghu-arm64e-iig-ptrauth-cast.patch
+05-jinghu-arm64e-vfpthunk-ioworkloop-pm.patch
+06-jinghu-lockdown-mode-public-sysctl.patch
+07-jinghu-darwin26-bringup.patch
+08-jinghu-arm64e-signed-block-descriptors.patch

@@ -1,0 +1,189 @@
+schema_version = 2
+
+[board]
+example = false
+name = "dijun"
+soc = "XRING O1"
+description = "Xiaomi 15S Pro (O2S, XRING O1)"
+kit = "dijun"
+soc_source = "xring-o1"
+os_profile = "macos-27.3-26C5035r"
+
+[arch]
+# 16 KiB CPU + 4 KiB GPU hybrid mode (XRING O1 ARMv9.2 natively supports 16 KiB granule).
+page_size = 16384
+
+[userdata]
+# Dedicated macOS backing partition on LUN 2 (sdc, 4096 B LBA) discovered dynamically
+# by GPT name ("unixnu" first, then "linux") via JinghuShngPartition.h with 6-layer
+# hardware write fencing. Zero GPT modification.
+first_lba = 63365376
+last_lba = 129089279
+lba_bytes = 4096
+
+[kernel]
+defconfig = "dijun_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/xring-o1.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "device:patches/xnu/pre-os-series", "os:patches/xnu/series", "device:patches/xnu/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-libpthread-kernel.py",
+  "component:RamBlock",
+  "component:GopFramebuffer",
+  "component:AppleKeyStoreState",
+]
+
+[firmware]
+# Built externally by Project Silicium multi-boot pipeline:
+#   tools/build_dijun_uefi_v84_macos.py -> Mu-dijun-v84-oled-macos.img
+config = "dijun"
+dsc = "Platforms/Xiaomi/dijunPkg/dijun.dsc"
+fd = "Build/dijunPkg/DEBUG_CLANGDWARF/FV/SILICIUM_UEFI.fd"
+preflight = []
+submodules = []
+patches = []
+packages = ["{uefi}", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}"]
+
+[firmware.defines]
+DEVICE_MODEL = "dijun"
+
+[bootimg]
+# Stock boot_a/boot_b partitions are 100,663,296 bytes (96 MiB), Android v4.
+max_image_bytes = 100663296
+
+[payload]
+volume = "DIJUNESP"
+size_mib = 200
+loader = "firmware"
+title = "macOS 27.3 (dijun)"
+# Matches Bank 1 (12 GiB minus 8 KiB border_prot_mem1@0x3FFFFE000) on 16 GiB LPDDR5T dijun.
+dram_size = "0x2FFFFE000"
+panic_screen = false
+timeout = 3
+kernel_args = [
+  "serial=3",
+  "debug=0x14e",
+  "-no_slto_panic",
+  "wdt=-1",
+  "use_contiguous_hint=0",
+  "kt_fixed_zones=120",
+  "sched_preemption_disable_debug_mode=0",
+  "interrupt-masked-debug-mode=0",
+  "validation_disables=0x11040",
+  "kernel_stack_pages=2",
+  "cpus=10",
+  "smp=1",
+  "armcpu-self-ipi=1",
+  "violin_ramoops=1",
+  "xring-wdt-kick=1",
+  "xring-dpu-refresh=1",
+  "timebase-hz=24000000",
+  "timebase-user=1",
+  "cs-lazy=1",
+  "boot-payload-release=1",
+  "acm_fastsim=1",
+  "native-source-storage=1",
+  "ethernet=1",
+  "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "gop-timed-present=1",
+  "offline-legacy-phase=4",
+  "offline-key-events=1",
+  "aks=1",
+  "aks-sls=3",
+  "aks-data-identity=1",
+  "aks-keybag=1",
+  "apfs-boot-shim=1",
+  "vsync=120",
+  "vsync-fixed=1",
+  "early-retire=1",
+]
+# Signed-text fixups for macOS 27.3 (26C5035r):
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+  "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+  "dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294",
+]
+
+[payload.install]
+title = "Initialize macOS Data and boot"
+confirm = "Erase macOS Data on unixnu/linux partition and initialize it from this installation seed?"
+confirm_titles = ["Initialize Data and boot"]
+confirm_args = ["data-reset=1 aks-data-identity=2"]
+
+[payload.adt]
+# T6050, Mac17,11 identity for macOS 27.3 (26C5035r).
+chip_id = "6050"
+# Full 11.8125 GiB (12,096 MiB) XNU owned bootstrap window covering dijun's Bank 1
+# (0x10C000000..0x3FFFFE000) directly without touching Bank 0 carveouts or MMIO!
+owned_memory_size = "0x2F4000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+packed_data_ramdisk = true
+persistent_data = true
+loader_inputs = true
+psci_method = "smc"
+unique_chip_id = "required"
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+
+[payload.runtime]
+target = "macos27"
+build = "26C5035r"
+data_seed_tool = "scripts/make-macos-data-seed.py"
+data_gib = 64
+skip_setup = true
+boot_shims = true
+
+[device_tree]
+source = "device:dts/dijun.dts"
+include_dirs = ["soc:dts"]
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "XnuPrelink",
+  "DarwinBoot",
+  "VerifiedRoot",
+  "RamBlock",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "SoftwareAES",
+]
+
+[adt.product.string]
+"product-name" = "Xiaomi 15S Pro"
+"product-description" = "Xiaomi 15S Pro"
+"product-soc-name" = "Xiaomi XRING O1"
+"artwork-display-gamut" = "sRGB"
+
+[adt.product.u32]
+"thin-bezel" = 1
+"artwork-device-subtype" = 1986
+
+[adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+"kern.maxvnodes" = 32768
+
+[package]
+unixnu = "../UniXNU"
+boot_partition_bytes = 100663296
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "dijun_macos_defconfig"

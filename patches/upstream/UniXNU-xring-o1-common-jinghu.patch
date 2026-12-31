@@ -1,0 +1,1116 @@
+diff --git a/drivers/XringCamera/XringCameraOv32dRegs.h b/drivers/XringCamera/XringCameraOv32dRegs.h
+index 2c1bfeb..c138314 100644
+--- a/drivers/XringCamera/XringCameraOv32dRegs.h
++++ b/drivers/XringCamera/XringCameraOv32dRegs.h
+@@ -27,7 +27,7 @@ typedef struct {
+ static inline const xring_cam_ov32d_reg8_t *xring_cam_ov32d_live_init_regs(uint32_t *cnt_out)
+ {
+     static const xring_cam_ov32d_reg8_t kOv32dLiveInitRegs[XR_CAM_LIVE_OV32D_INIT_CNT] = {
+-        { 0x1001u, 0x04u, 1u }, { 0x0103u, 0x01u, 5u }, { 0x0102u, 0x01u, 0u }, { 0x032Eu, 0x02u, 0u },
++        { 0x1001u, 0x04u, 1u }, { 0x0103u, 0x01u, 5u }, { 0x0102u, 0x00u, 0u }, { 0x032Eu, 0x02u, 0u },
+         { 0x0360u, 0x01u, 0u }, { 0x1003u, 0x01u, 0u }, { 0x1216u, 0x00u, 0u }, { 0x1217u, 0x00u, 0u },
+         { 0x1218u, 0x00u, 0u }, { 0x3016u, 0x90u, 0u }, { 0x3025u, 0x89u, 0u }, { 0x3026u, 0x00u, 0u },
+         { 0x3027u, 0x01u, 0u }, { 0x3029u, 0x00u, 0u }, { 0x3400u, 0x1Cu, 0u }, { 0x3401u, 0x80u, 0u },
+diff --git a/drivers/XringCamera/XringCameraProbe.cpp b/drivers/XringCamera/XringCameraProbe.cpp
+index d5faf94..4cc9f17 100644
+--- a/drivers/XringCamera/XringCameraProbe.cpp
++++ b/drivers/XringCamera/XringCameraProbe.cpp
+@@ -746,9 +746,8 @@ static int wlSetLdo(SensorProbeCtx *c, uint8_t ldoIdx, uint32_t uv, bool enable)
+     uint8_t bit = static_cast<uint8_t>(1u << (ldoIdx - 1u));
+     uint8_t regAddr = static_cast<uint8_t>(XR_CAM_WL28661D_REG_LDO1 + (ldoIdx - 1u));
+     if (enable) {
+-        if ((c->wlOrigEn & bit) != 0u) {
+-            return XR_CAM_OK; /* already on before probe: do not disturb */
+-        }
++        /* Boot 121 fix: ALWAYS program target voltage & enable bit even if wlOrigEn had stale bit set
++         * (on jinghu UEFI leaves en=0x0a with ldo=64/00/00/00, so skipping starved Rear LDO2/LDO4!). */
+         uint8_t code = 0u;
+         int rc = xring_cam_wl28661d_encode_uv(ldoIdx, uv, &code);
+         if (rc != XR_CAM_OK) return rc;
+@@ -763,9 +762,6 @@ static int wlSetLdo(SensorProbeCtx *c, uint8_t ldoIdx, uint32_t uv, bool enable)
+         if (rc == XR_CAM_OK) c->wlCurEn = nextEn;
+         return rc;
+     }
+-    if ((c->wlOrigEn & bit) != 0u) {
+-        return XR_CAM_OK; /* preserve pre-existing enabled rail */
+-    }
+     uint8_t nextEn = static_cast<uint8_t>(c->wlCurEn & static_cast<uint8_t>(~bit));
+     (void)xring_cam_dwi2c_write_reg8(cbWinRd32, cbWinWr32, cbDelayUs, &c->wI2c5,
+                                      XR_CAM_WL28661D_ADDR7, XR_CAM_WL28661D_REG_EN, nextEn,
+@@ -787,7 +783,7 @@ static int pmicRailSet(SavedPmicRail *r, uint16_t pwrAddr, uint16_t vsetAddr, ui
+             xring_pmic_ro_read_ns(vsetAddr, &r->origVset, 1u) != 0) {
+             return XR_CAM_ERR_IO;
+         }
+-        r->wasOn = ((r->origPwr & (XR_CAM_PMIC_SW_EN_BIT | XR_CAM_PMIC_VR_EN_BIT)) != 0u);
++        r->wasOn = ((r->origPwr & XR_CAM_PMIC_VR_EN_BIT) != 0u);
+         if (r->wasOn) return XR_CAM_OK;
+         uint8_t sel = 0u;
+         int rc = xring_cam_pmic_encode_mv(vsetAddr, mv, &sel);
+@@ -2700,6 +2696,13 @@ static __attribute__((noinline)) void s2bStartLiveSensorMpuStep(Stage2bBootCtx *
+      * and write manual ae_hal tag32 before Frame 1 so both Rear S5KJN1 & Front OV32D40 converge
+      * cleanly from dim indoor (~30ms / 15.5x) to bright daylight (~200us / 1.25x). */
+     xring_cam_ae_ctrl_init(&c->aeCtrl);
++    if (isFront) {
++        /* Boot 127: Front OV32D40 (0.61um pixels) supports up to 62.0x analog gain; unlock 48.0x
++         * (12288 Q8) and start indoors at 30ms / 6.0x so Frame 1 is bright and low-noise. */
++        c->aeCtrl.max_gain_q8 = 12288u;
++        c->aeCtrl.exp_us      = XR_CAM_LIVE_AE_MAX_EXP_US;
++        c->aeCtrl.gain_q8     = 1536u;
++    }
+     xring_cam_awb_ctrl_init(&c->awbCtrl, isFront);
+     (void)xring_cam_live_apply_ae_hal_manual(c->cbmLow.va, c->cbmLow.size,
+                                              c->aeCtrl.exp_us, c->aeCtrl.gain_q8);
+@@ -4471,7 +4474,8 @@ static void s2bRamlogEmitCb(void *vctx, uint32_t rec_idx, uint64_t seq,
+         kprintf("[XRING_CAMERA] s2b rlog: --- omitted %u middle records ---\n",
+                 ec->omitted_mid);
+     }
+-    if (line != nullptr && line[0] != '\0') {
++    /* Boot 121: suppress verbose rlog kprintf flood during normal UVC streaming (only keep summary) */
++    if (line != nullptr && line[0] != '\0' && rec_idx < 12u) {
+         kprintf("[XRING_CAMERA] s2b rlog[%03u]: %s\n", rec_idx, line);
+     }
+ }
+diff --git a/drivers/XringCamera/XringCameraStage2bCore.h b/drivers/XringCamera/XringCameraStage2bCore.h
+index 24490eb..89f489e 100644
+--- a/drivers/XringCamera/XringCameraStage2bCore.h
++++ b/drivers/XringCamera/XringCameraStage2bCore.h
+@@ -5117,7 +5117,7 @@ static inline int xring_cam_live_build_s5kjn1_yaml_v2(uint64_t yaml_iova,
+                                                       size_t cap,
+                                                       uint32_t *reg_cnt_out)
+ {
+-    static const char kAdapterName[] = "violin_qtech_s5kjn1_wide_sensor";
++    static const char kAdapterName[] = "jinghu_qtech_s5kjn1_wide_sensor";
+     uint16_t op_mul = 0u, reg_080e = 0u;
+     uint32_t data_rate_mbps = 0u, rx_eq = 0u;
+     if (!buf || cap < XR_CAM_PPM_YAML_SIZE || csi_id > XR_CAM_LIVE_MAX_CSI_ID ||
+@@ -5339,7 +5339,7 @@ static inline int xring_cam_live_build_ov32d_yaml(uint64_t yaml_iova,
+                                                   size_t cap,
+                                                   uint32_t *reg_cnt_out)
+ {
+-    static const char kAdapterName[] = "violin_ofilm_ov32d_front_sensor";
++    static const char kAdapterName[] = "jinghu_ofilm_ov32d_front_sensor";
+     if (!buf || cap < XR_CAM_LIVE_OV32D_YAML_SIZE || csi_id > XR_CAM_LIVE_MAX_CSI_ID ||
+         yaml_iova == 0ULL || (yaml_iova & 0x3FULL) != 0ULL) {
+         return XR_CAM_ERR_ARG;
+@@ -6653,8 +6653,8 @@ static inline uint32_t xring_cam_q10_to_f32_bits(uint32_t val_q10)
+ #define XR_CAM_AWB_MAX_Q10            2400u
+ #define XR_CAM_AWB_REAR_D65_R_Q10     1580u
+ #define XR_CAM_AWB_REAR_D65_B_Q10     1552u
+-#define XR_CAM_AWB_FRONT_D65_R_Q10    1522u
+-#define XR_CAM_AWB_FRONT_D65_B_Q10    1311u
++#define XR_CAM_AWB_FRONT_D65_R_Q10    1360u
++#define XR_CAM_AWB_FRONT_D65_B_Q10    1180u
+ 
+ typedef struct {
+     uint16_t r_q10;
+@@ -6799,6 +6799,7 @@ typedef struct {
+     uint32_t steps;
+     uint16_t last_raw_mean10;
+     uint16_t last_sig10;
++    uint32_t max_gain_q8; /* 0 = default XR_CAM_LIVE_AE_MAX_GAIN_Q8 (15.5x); Front OV32D40 sets 12288 (48.0x) */
+ } xring_cam_ae_ctrl_t;
+ 
+ static inline void xring_cam_ae_ctrl_init(xring_cam_ae_ctrl_t *ae)
+@@ -6809,14 +6810,18 @@ static inline void xring_cam_ae_ctrl_init(xring_cam_ae_ctrl_t *ae)
+     ae->steps           = 0u;
+     ae->last_raw_mean10 = 0u;
+     ae->last_sig10      = 0u;
++    ae->max_gain_q8     = XR_CAM_LIVE_AE_MAX_GAIN_Q8;
+ }
+ 
+ static inline void xring_cam_ae_ctrl_step(xring_cam_ae_ctrl_t *ae, uint16_t raw_mean10)
+ {
+     if (!ae) return;
++    uint32_t max_g = (ae->max_gain_q8 >= XR_CAM_LIVE_AE_MAX_GAIN_Q8 && ae->max_gain_q8 <= 15872u)
++                         ? ae->max_gain_q8 : XR_CAM_LIVE_AE_MAX_GAIN_Q8;
+     if (ae->exp_us < XR_CAM_LIVE_AE_MIN_EXP_US || ae->exp_us > XR_CAM_LIVE_AE_MAX_EXP_US ||
+-        ae->gain_q8 < XR_CAM_LIVE_AE_MIN_GAIN_Q8 || ae->gain_q8 > XR_CAM_LIVE_AE_MAX_GAIN_Q8) {
++        ae->gain_q8 < XR_CAM_LIVE_AE_MIN_GAIN_Q8 || ae->gain_q8 > max_g) {
+         xring_cam_ae_ctrl_init(ae);
++        ae->max_gain_q8 = max_g;
+     }
+     uint32_t sig = (raw_mean10 > XR_CAM_LIVE_BLC_RAW10)
+                        ? ((uint32_t)raw_mean10 - XR_CAM_LIVE_BLC_RAW10)
+@@ -6831,7 +6836,7 @@ static inline void xring_cam_ae_ctrl_step(xring_cam_ae_ctrl_t *ae, uint16_t raw_
+ 
+     uint64_t ev_cur = (uint64_t)ae->exp_us * (uint64_t)ae->gain_q8;
+     uint64_t ev_min = (uint64_t)XR_CAM_LIVE_AE_MIN_EXP_US * (uint64_t)XR_CAM_LIVE_AE_MIN_GAIN_Q8;
+-    uint64_t ev_max = (uint64_t)XR_CAM_LIVE_AE_MAX_EXP_US * (uint64_t)XR_CAM_LIVE_AE_MAX_GAIN_Q8;
++    uint64_t ev_max = (uint64_t)XR_CAM_LIVE_AE_MAX_EXP_US * (uint64_t)max_g;
+     uint64_t ev_new = ev_cur;
+ 
+     if (sig < XR_CAM_LIVE_AE_BAND_LO) {
+@@ -6869,7 +6874,7 @@ static inline void xring_cam_ae_ctrl_step(xring_cam_ae_ctrl_t *ae, uint16_t raw_
+         ae->exp_us  = XR_CAM_LIVE_AE_MAX_EXP_US;
+         ae->gain_q8 = (uint32_t)(ev_new / (uint64_t)XR_CAM_LIVE_AE_MAX_EXP_US);
+         if (ae->gain_q8 < XR_CAM_LIVE_AE_MIN_GAIN_Q8) ae->gain_q8 = XR_CAM_LIVE_AE_MIN_GAIN_Q8;
+-        if (ae->gain_q8 > XR_CAM_LIVE_AE_MAX_GAIN_Q8) ae->gain_q8 = XR_CAM_LIVE_AE_MAX_GAIN_Q8;
++        if (ae->gain_q8 > max_g) ae->gain_q8 = max_g;
+     }
+ }
+ 
+@@ -6886,7 +6891,7 @@ static inline int xring_cam_live_apply_ae_hal_manual(uint8_t *cbm_low,
+     if (exp_us < XR_CAM_LIVE_AE_MIN_EXP_US) exp_us = XR_CAM_LIVE_AE_MIN_EXP_US;
+     if (exp_us > XR_CAM_LIVE_AE_MAX_EXP_US) exp_us = XR_CAM_LIVE_AE_MAX_EXP_US;
+     if (gain_q8 < XR_CAM_LIVE_AE_MIN_GAIN_Q8) gain_q8 = XR_CAM_LIVE_AE_MIN_GAIN_Q8;
+-    if (gain_q8 > XR_CAM_LIVE_AE_MAX_GAIN_Q8) gain_q8 = XR_CAM_LIVE_AE_MAX_GAIN_Q8;
++    if (gain_q8 > 15872u) gain_q8 = 15872u; /* Up to 62.0x for OV32D40; Rear S5KJN1 capped in aeCtrl.max_gain_q8 */
+ 
+     uint8_t *ae_hal = cbm_low + XR_CAM_PE_SEC4_IN_OFF + XR_CAM_PE_SEC4_TAG32_AE_HAL_OFF;
+     ae_hal[XR_CAM_LIVE_AE_HAL_CTRL_MODE_OFF] = XR_CAM_LIVE_AE_HAL_CTRL_MODE_OFF_VAL;
+@@ -8218,7 +8223,7 @@ static XR_CAM_NOINLINE int xring_cam_m2_isp_mcu_557m_clks(xring_cam_rd32_fn m2_r
+ #define XR_CAM_ISP_CBM_LOW_SIZE             0x00200000u /* 2 MiB */
+ #define XR_CAM_ISP_POOL_BASE_OFF            0x00200000u /* IOVA 0x40200000 */
+ #define XR_CAM_ISP_POOL_CHUNK_SIZE          0x01000000u /* 16 MiB per pageable chunk */
+-#define XR_CAM_ISP_POOL_CHUNK_COUNT         12u         /* Wave 3.53b: 12 x 16 MiB = 192 MiB (2.35x Rear 81.5 MiB headroom for 2-in-flight!) */
++#define XR_CAM_ISP_POOL_CHUNK_COUNT         6u          /* Boot 121: 6 x 16 MiB = 96 MiB (fits Front 55.8M & Rear 81.5M; saves 96 MiB wired RAM!) */
+ #define XR_CAM_ISP_POOL_TOTAL_SIZE          (XR_CAM_ISP_POOL_CHUNK_SIZE * XR_CAM_ISP_POOL_CHUNK_COUNT)
+ #define XR_CAM_ISP_OUT_SLOT_COUNT           2u          /* Wave 3.53b: 2 rotating PE:250 NV12 slots for 2-in-flight pipelining */
+ #define XR_CAM_ISP_OUT_IOVA_OFF             (XR_CAM_ISP_POOL_BASE_OFF + XR_CAM_ISP_POOL_TOTAL_SIZE) /* 0x0C200000 */
+@@ -10421,7 +10426,7 @@ static inline int xring_cam_s2b_boot_run(const xring_cam_s2b_boot_ops_t *ops,
+                 }
+             }
+             uint32_t step_ms = (cfg->enable_s3_stream && cfg->enable_mcu_557m &&
+-                                res->boot_done && res->rpmsg_isp_seen && res->svc_online_seen) ? 2u : 10u;
++                                res->boot_done && res->rpmsg_isp_seen && res->svc_online_seen) ? 6u : 10u;
+             if (res->boot_done) {
+                 if (cfg->enable_s3_stream && res->rpmsg_isp_seen && res->svc_online_seen) {
+                     /* Wave 3.41/3.53a: Continuous Stage-3 stream polls every 2 ms for low-latency
+@@ -15226,9 +15231,9 @@ static __attribute__((noinline)) uint32_t xring_cam_s2b_selftest_part4av(void)
+                      (XR_CAM_PE_SEC4_TAG30_LSC_TAB_OFF == 2243u) &&
+                      (XR_CAM_PE_SEC4_TAG30_LSC_TAB_SIZE == 11668u) &&
+                      (XR_CAM_ISP_OUT_BUF_SIZE == 0x01800000u) &&
+-                     (XR_CAM_ISP_POOL_CHUNK_COUNT == 12u) &&
++                     (XR_CAM_ISP_POOL_CHUNK_COUNT == 6u) &&
+                      (XR_CAM_ISP_OUT_SLOT_COUNT == 2u) &&
+-                     (XR_CAM_ISP_CBM_TOTAL_SIZE == 0x0F200000u) &&
++                     (XR_CAM_ISP_CBM_TOTAL_SIZE == 0x09200000u) &&
+                      (XR_CAM_ISP_CBM_TOTAL_SIZE <= XR_CAM_ISP_MPU_WINDOW_SIZE);
+         bool ok_rl = xring_cam_ramlog_is_dumpstack_noise("cam_dump_util.c:186:event_record()|||[Dump Tool]sp_buffer_header is NULL") &&
+                      xring_cam_ramlog_is_dumpstack_noise("[Dump Tool]sp_buffer_header is NULL") &&
+diff --git a/drivers/XringI2c/XringI2c.cpp b/drivers/XringI2c/XringI2c.cpp
+index e9895da..b63d986 100644
+--- a/drivers/XringI2c/XringI2c.cpp
++++ b/drivers/XringI2c/XringI2c.cpp
+@@ -435,3 +435,63 @@ bool XringI2cBus::writeReg8(uint8_t addr7, uint8_t reg, uint8_t val)
+     IOLockUnlock(lock_);
+     return ok;
+ }
++
++bool XringI2cBus::writeBlock(uint8_t addr7, uint8_t reg, const uint8_t *buf, size_t len)
++{
++    if (!ready_ || !buf || len == 0u || len > 64u) {
++        return false;
++    }
++    IOLockLock(lock_);
++
++    bool ok = false;
++    if (prepareTransfer(addr7)) {
++        bool aborted = false;
++        write32(kRegDataCmd, static_cast<uint32_t>(reg));
++
++        size_t sent = 0u;
++        uint32_t totalBudgetUs = kTimeoutUs + static_cast<uint32_t>(len) * 2000u;
++        uint32_t elapsed = 0u;
++        while (sent < len && elapsed < totalBudgetUs) {
++            uint32_t raw = read32(kRegRawIntrStat);
++            if ((raw & kIntrTxAbrt) != 0u) {
++                lastAbortSource_ = read32(kRegTxAbrtSrc);
++                (void)read32(kRegClrTxAbrt);
++                aborted = true;
++                break;
++            }
++            if ((read32(kRegStatus) & 0x02u) != 0u) { /* IC_STATUS TFNF (TX FIFO Not Full) */
++                uint32_t cmd = static_cast<uint32_t>(buf[sent]);
++                if (sent + 1u == len) {
++                    cmd |= kCmdStop;
++                }
++                write32(kRegDataCmd, cmd);
++                sent++;
++            } else {
++                IODelay(10);
++                elapsed += 10u;
++            }
++        }
++
++        if (!aborted && sent == len) {
++            for (uint32_t stopElapsed = 0u; stopElapsed < kTimeoutUs; stopElapsed += 10u) {
++                uint32_t raw = read32(kRegRawIntrStat);
++                if ((raw & kIntrTxAbrt) != 0u) {
++                    lastAbortSource_ = read32(kRegTxAbrtSrc);
++                    (void)read32(kRegClrTxAbrt);
++                    break;
++                }
++                uint32_t st = read32(kRegStatus);
++                if ((raw & kIntrStopDet) != 0u && (st & kStatTfe) != 0u && (st & kStatMstActivity) == 0u) {
++                    ok = true;
++                    break;
++                }
++                IODelay(10);
++            }
++        }
++        (void)read32(kRegClrIntr);
++        (void)disableController();
++    }
++
++    IOLockUnlock(lock_);
++    return ok;
++}
+diff --git a/drivers/XringI2c/XringI2c.h b/drivers/XringI2c/XringI2c.h
+index 99324b9..c0569f2 100644
+--- a/drivers/XringI2c/XringI2c.h
++++ b/drivers/XringI2c/XringI2c.h
+@@ -43,6 +43,9 @@ public:
+     /* Single 8-bit register write: START + addr(W) + reg + val + STOP. */
+     bool writeReg8(uint8_t addr7, uint8_t reg, uint8_t val);
+ 
++    /* Multi-byte register write (1..64 bytes): START + addr(W) + reg + N bytes + STOP. */
++    bool writeBlock(uint8_t addr7, uint8_t reg, const uint8_t *buf, size_t len);
++
+ private:
+     uint32_t read32(uint32_t off) const;
+     void write32(uint32_t off, uint32_t val) const;
+diff --git a/drivers/XringMaliCsf/XringMaliCsfRegs.h b/drivers/XringMaliCsf/XringMaliCsfRegs.h
+index 0509401..cd0e3a5 100644
+--- a/drivers/XringMaliCsf/XringMaliCsfRegs.h
++++ b/drivers/XringMaliCsf/XringMaliCsfRegs.h
+@@ -370,6 +370,10 @@
+ #define MALI_CS_IN_BASE_LO                  0x0010U
+ #define MALI_CS_IN_BASE_HI                  0x0014U
+ #define MALI_CS_IN_SIZE                     0x0018U
++#define MALI_CS_IN_TILER_HEAP_START_LO      0x0020U
++#define MALI_CS_IN_TILER_HEAP_START_HI      0x0024U
++#define MALI_CS_IN_TILER_HEAP_END_LO        0x0028U
++#define MALI_CS_IN_TILER_HEAP_END_HI        0x002CU
+ #define MALI_CS_IN_USER_INPUT_LO            0x0030U
+ #define MALI_CS_IN_USER_INPUT_HI            0x0034U
+ #define MALI_CS_IN_USER_OUTPUT_LO           0x0038U
+@@ -386,6 +390,11 @@
+ #define MALI_CS_OUT_FAULT_INFO_HI           0x008CU
+ #define MALI_CS_OUT_FATAL_INFO_LO           0x0090U
+ #define MALI_CS_OUT_FATAL_INFO_HI           0x0094U
++#define MALI_CS_OUT_HEAP_VT_START           0x00C0U
++#define MALI_CS_OUT_HEAP_VT_END             0x00C4U
++#define MALI_CS_OUT_HEAP_FRAG_END           0x00CCU
++#define MALI_CS_OUT_HEAP_ADDRESS_LO         0x00D0U
++#define MALI_CS_OUT_HEAP_ADDRESS_HI         0x00D4U
+ 
+ #define MALI_CS_STATE_MASK                  0x7U
+ #define MALI_CS_STATE_STOP                  0x0U
+diff --git a/drivers/XringVcodec/XringVcodecHw.cpp b/drivers/XringVcodec/XringVcodecHw.cpp
+index c5937df..5828d65 100644
+--- a/drivers/XringVcodec/XringVcodecHw.cpp
++++ b/drivers/XringVcodec/XringVcodecHw.cpp
+@@ -71,6 +71,10 @@ int xring_vcodec_d5500_hw_exec_vcmd(uint64_t cmd_pa, uint32_t cmd_bytes,
+                                     uint64_t status_pa, uint32_t *status_va,
+                                     uint32_t *out_sw1, uint32_t *out_irq,
+                                     uint32_t *out_cycles, uint32_t *out_dt_us);
++int xring_vcodec_d5500_hw_set_vdec_div(uint32_t div_val,
++                                       uint32_t *out_sw,
++                                       uint32_t *out_div_before,
++                                       uint32_t *out_div_after);
+ int xring_vcodec_d5500_hw_release(void);
+ uint32_t xring_vcodec_is_qemu(void);
+ }
+@@ -4365,16 +4369,21 @@ int xring_vcodec_d5500_hw_exec_vcmd(uint64_t cmd_pa, uint32_t cmd_bytes,
+ 
+     uint32_t irqStat = 0u;
+     uint32_t polls = 0u;
+-    for (polls = 0u; polls < 2000u; ++polls) {
++    for (polls = 0u; polls < 500u; ++polls) {
+         irqStat = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_STATUS);
+         if ((irqStat & 0x1Fu) != 0u) {
+             winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_STATUS, irqStat & 0x1Fu);
+             break;
+         }
+-        IODelay(50u);
++        if (polls < 200u) {
++            IODelay(25u);
++        } else {
++            IOSleep(1u);
++        }
+     }
+     uint64_t t1 = arm64ReadCntpct();
+-    uint32_t dtUs = xring_vcodec_safe_dt_us(t0, t1, frq, polls * 50u);
++    uint32_t estUs = (polls <= 200u) ? (polls * 25u) : (5000u + (polls - 200u) * 1000u);
++    uint32_t dtUs = xring_vcodec_safe_dt_us(t0, t1, frq, estUs);
+ 
+     uint32_t liveSw1 = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_REG_INTERRUPT);
+     arm64CacheInvalPoC(nullptr, status_va, 256u);
+@@ -4428,6 +4437,43 @@ int xring_vcodec_d5500_hw_exec_vcmd(uint64_t cmd_pa, uint32_t cmd_bytes,
+     return rc;
+ }
+ 
++int xring_vcodec_d5500_hw_set_vdec_div(uint32_t div_val,
++                                       uint32_t *out_sw,
++                                       uint32_t *out_div_before,
++                                       uint32_t *out_div_after)
++{
++    IOLock *lk = ensureVcodecLock();
++    if (lk) IOLockLock(lk);
++    if (gIsQemu != 0u || !gD5500VdecHw || gD5500VdecRefCount == 0u || !gD5500VdecHw->media1Crg.va) {
++        if (lk) IOLockUnlock(lk);
++        return -2;
++    }
++    LiveVdecHwState *hw = gD5500VdecHw;
++    uint32_t sw0 = winRd32(&hw->media1Crg, XRING_VCODEC_M1_CRG_CLKSW0);
++    uint32_t div2 = winRd32(&hw->media1Crg, XRING_VCODEC_M1_CRG_CLKDIV2);
++    uint32_t sw = (sw0 >> 4) & 3u;
++    uint32_t before = (div2 >> 1) & 0x3Fu;
++    uint32_t after = before;
++    if (div_val >= 1u && div_val <= 63u) {
++        /* Hiword-masked write to DIV_CLK_VDEC_CORE bits [6:1] ONLY (never touches CLKSW0 or ACLK_MEDIA1_BUS) */
++        uint32_t wr = (0x007Eu << 16) | ((div_val & 0x3Fu) << 1);
++        winWr32(&hw->media1Crg, XRING_VCODEC_M1_CRG_CLKDIV2, wr);
++        for (uint32_t i = 0u; i < 200u; ++i) {
++            if ((winRd32(&hw->media1Crg, XRING_VCODEC_M1_CRG_CLKST1) & (1u << 5)) != 0u) {
++                break;
++            }
++            IODelay(1u);
++        }
++        IODelay(2u);
++        after = (winRd32(&hw->media1Crg, XRING_VCODEC_M1_CRG_CLKDIV2) >> 1) & 0x3Fu;
++    }
++    if (out_sw)         *out_sw = sw;
++    if (out_div_before) *out_div_before = before;
++    if (out_div_after)  *out_div_after = after;
++    if (lk) IOLockUnlock(lk);
++    return 0;
++}
++
+ int xring_vcodec_d5500_hw_release(void)
+ {
+     IOLock *lk = ensureVcodecLock();
+diff --git a/drivers/XringWifi/XringPcie.cpp b/drivers/XringWifi/XringPcie.cpp
+index 5187cc6..64887d8 100644
+--- a/drivers/XringWifi/XringPcie.cpp
++++ b/drivers/XringWifi/XringPcie.cpp
+@@ -42,6 +42,7 @@
+ 
+ extern "C" {
+ void kprintf(const char *fmt, ...);
++int printf(const char *fmt, ...);
+ void thread_yield_to_preemption(void);
+ int xring_pmic_enable_clk32k_o2(uint8_t *outBefore, uint8_t *outAfter);
+ int violin_wifi_fw_ready(void);
+@@ -52,6 +53,7 @@ void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_XringWifiNet.cpp
+ void sheng_wifi_net_start(const uint8_t mac[6]);
+ 
+ volatile uint32_t xring_pcie1_stats[4] = {0u, 0u, 0u, 0u};
++volatile uint32_t xring_wifi_diag[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+ struct nw_wifi_stats nw_wifi_stats = {};
+ volatile uint64_t nw_wifi_where[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+ }
+@@ -237,7 +239,7 @@ void wifiDeriveAndPublishMac(const Mt6639State &ws, uint8_t outMac[6])
+         memcpy(outMac, ws.mac_addr, 6u);
+     } else {
+         /* Match UniXNU WifiProbe.cpp: deterministic locally-administered unicast MAC from /chosen/unique-chip-id */
+-        uint64_t seed = 0x<device-serial>ULL;
++        uint64_t seed = 0x4A494E4748550001ULL;
+         if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+             OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+             if (id && id->getLength() >= sizeof(seed)) {
+@@ -272,17 +274,19 @@ void wifiDeriveAndPublishMac(const Mt6639State &ws, uint8_t outMac[6])
+ void wifiStartNetInterface(const uint8_t mac[6])
+ {
+     if (gPcie.wifiNetStarted) return;
++#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+     if (!handle) {
+-        kprintf("[XRING_MT6639] FAIL: OSMetaClass::preModLoad failed for XringWifiNet\n");
++        printf("[XRING_MT6639] FAIL: OSMetaClass::preModLoad failed for XringWifiNet\n");
+         return;
+     }
+     native_wifi_net_static_init();
+     const OSReturn r = OSMetaClass::postModLoad(handle);
+     if (r != kOSReturnSuccess) {
+-        kprintf("[XRING_MT6639] FAIL: OSMetaClass::postModLoad failed (%d)\n", static_cast<int>(r));
++        printf("[XRING_MT6639] FAIL: OSMetaClass::postModLoad failed (%d)\n", static_cast<int>(r));
+         return;
+     }
++#endif
+     gPcie.wifiNetStarted = true;
+     sheng_wifi_net_start(mac);
+ }
+@@ -550,7 +554,7 @@ static void wifiLogAuthTxPower(const Mt6639StaState &sta)
+ 
+ void wifiLogScanSummary(const Mt6639StaState &sta, const Mt6639State &hw)
+ {
+-    kprintf("[XRING_MT6639] scan_done #%u seq=%u ch=%u fw_bcn=%u bss=%u rx4=%u rx5=%u rx6=%u bcn=%u prb=%u fcs=%u non2=%u(w0=0x%08x)\n",
++    printf("[XRING_MT6639] scan_done #%u seq=%u ch=%u fw_bcn=%u bss=%u rx4=%u rx5=%u rx6=%u bcn=%u prb=%u fcs=%u non2=%u(w0=0x%08x)\n",
+             sta.scans_done, static_cast<unsigned>(sta.last_scan_done_seq),
+             static_cast<unsigned>(sta.last_scan_done_chans), sta.last_scan_done_bcns,
+             sta.bss_count, hw.rx4_pkts, hw.rx5_pkts, hw.rx6_pkts,
+@@ -570,7 +574,7 @@ void wifiLogScanSummary(const Mt6639StaState &sta, const Mt6639State &hw)
+                           (e.sec_flags & MT6639_SEC_WPA2) ? "WPA2" :
+                           (e.sec_flags & MT6639_SEC_WPA)  ? "WPA"  :
+                           (e.sec_flags & MT6639_SEC_PRIVACY) ? "WEP" : "OPEN";
+-        kprintf("[XRING_MT6639]   AP[%u] %02x:%02x:%02x:%02x:%02x:%02x ch=%u(%uMHz) %ddBm %-4s \"%s\" (ie=%uB)\n",
++        if (i < 6u) printf("[XRING_MT6639]   AP[%u] %02x:%02x:%02x:%02x:%02x:%02x ch=%u(%uMHz) %ddBm %-4s \"%s\" (ie=%uB)\n",
+                 i, e.bssid[0], e.bssid[1], e.bssid[2], e.bssid[3], e.bssid[4], e.bssid[5],
+                 static_cast<unsigned>(e.channel), e.freq_mhz,
+                 static_cast<int>(e.signal_dbm), sec,
+@@ -1106,7 +1110,7 @@ void pcieBringUpThread(void *, wait_result_t)
+                                         if (pdl == MT6639_OK) {
+                                             Mt6639Status rdl = mt6639_phy_action_connfem(
+                                                 &mops, gPcie.wifiDmaVa, MT6639_DMA_PCI_BASE, &gPcie.wifiState);
+-                                            kprintf("[XRING_MT6639] phy_action fem_rc=%d tag=%u status=%u cal_rc=%d event=0x%02x status=%u emi=0x%08x/%u temp=%u nvram=%u\n",
++                                            printf("[XRING_MT6639] phy_action fem_rc=%d tag=%u status=%u cal_rc=%d event=0x%02x status=%u emi=0x%08x/%u temp=%u nvram=%u\n",
+                                                     ws.phy_fem_rc, static_cast<unsigned>(ws.phy_fem_tag),
+                                                     static_cast<unsigned>(ws.phy_fem_status), ws.phy_cal_rc,
+                                                     static_cast<unsigned>(ws.phy_cal_event), static_cast<unsigned>(ws.phy_cal_status),
+@@ -1169,7 +1173,7 @@ void pcieBringUpThread(void *, wait_result_t)
+                                                         kprintf("[XRING_MT6639] p2p_device_bss_init tx15_done=4 bss=%u\n",
+                                                                 MT6639_P2P_DEV_BSS_IDX);
+                                                     }
+-                                                    kprintf("[XRING_MT6639] sta_activate rc=%d stg=%u dmashdl=%u nvram=%u mbmc=%u(evts=%u,ok=%u,bss=0x%02x,band=0x%04x) cmd=(%u,err=%u) mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
++                                                    printf("[XRING_MT6639] sta_activate rc=%d stg=%u dmashdl=%u nvram=%u mbmc=%u(evts=%u,ok=%u,bss=0x%02x,band=0x%04x) cmd=(%u,err=%u) mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                                                             gPcie.wifiStaActRc, ws.stage, ws.dmashdl_done ? 1u : 0u,
+                                                             ws.nvram_frags_sent,
+                                                             (gPcie.wifiSta && gPcie.wifiSta->mbmc_enabled) ? 1u : 0u,
+@@ -1182,13 +1186,13 @@ void pcieBringUpThread(void *, wait_result_t)
+                                                             gPcie.wifiMac[0], gPcie.wifiMac[1], gPcie.wifiMac[2],
+                                                             gPcie.wifiMac[3], gPcie.wifiMac[4], gPcie.wifiMac[5]);
+                                                     if (const auto *sta = gPcie.wifiSta) {
+-                                                        kprintf("[XRING_MT6639] nvram_result sent=%u received=%u errors=%u last_cid=0x%04x last_status=0x%08x\n",
++                                                        printf("[XRING_MT6639] nvram_result sent=%u received=%u errors=%u last_cid=0x%04x last_status=0x%08x\n",
+                                                                 sta->nvram_frags_sent, sta->nvram_results, sta->nvram_result_errors,
+                                                                 static_cast<unsigned>(sta->last_cmd_res_cid), sta->last_cmd_res_status);
+                                                         for (unsigned i = 0; i < sta->rx6_cmd_result_errs &&
+                                                                 i < sizeof(sta->first_cmd_errors) / sizeof(sta->first_cmd_errors[0]); ++i) {
+                                                             const auto &err = sta->first_cmd_errors[i];
+-                                                            kprintf("[XRING_MT6639] cmd_result_error index=%u cid=0x%04x seq=%u status=0x%08x\n",
++                                                            printf("[XRING_MT6639] cmd_result_error index=%u cid=0x%04x seq=%u status=0x%08x\n",
+                                                                     i + 1u, static_cast<unsigned>(err.cid), static_cast<unsigned>(err.seq), err.status);
+                                                         }
+                                                     }
+@@ -1220,7 +1224,7 @@ void pcieBringUpThread(void *, wait_result_t)
+                                                             &gPcie.wifiState, gPcie.wifiSta,
+                                                             nullptr, 0u, nullptr, 0u, wifiNowMs());
+                                                         lck_mtx_unlock(gPcie.wifiLock);
+-                                                        kprintf("[XRING_MT6639] initial_scan rc=%d seq=%u\n",
++                                                        printf("[XRING_MT6639] initial_scan rc=%d seq=%u\n",
+                                                                 static_cast<int>(s0),
+                                                                 static_cast<unsigned>(gPcie.wifiSta->scan_seq));
+ 
+@@ -1414,10 +1418,11 @@ void pcieBringUpThread(void *, wait_result_t)
+                                                                     uint8_t pcmd[64];
+                                                                     uint32_t plen = mt6639_build_uni_band_radio_onoff(
+                                                                         pcmd, sizeof(pcmd), mt6639_next_seq(&gPcie.wifiState), pVal);
+-                                                                    (void)mt6639_tx15_submit_wait(
++                                                                    Mt6639Status prc = mt6639_tx15_submit_wait(
+                                                                         &mops, gPcie.wifiDmaVa, MT6639_DMA_PCI_BASE,
+                                                                         &gPcie.wifiState, pcmd, plen, 500u);
+                                                                     gPcie.wifiSta->radio_on = pVal;
++                                                                    printf("[XRING_MT6639] radio_power val=%u rc=%d\n", pVal ? 1u : 0u, static_cast<int>(prc));
+                                                                 }
+ 
+                                                                 if (doDisconnect) {
+@@ -1464,7 +1469,7 @@ void pcieBringUpThread(void *, wait_result_t)
+                                                                             sSsidLen > 0u ? sSsid : nullptr, sSsidLen,
+                                                                             sFreqCnt > 0u ? sFreqs : nullptr, sFreqCnt,
+                                                                             nowMs);
+-                                                                        kprintf("[XRING_MT6639] scan_req rc=%d seq=%u freqs=%u ssid_len=%u\n",
++                                                                        printf("[XRING_MT6639] scan_req rc=%d seq=%u freqs=%u ssid_len=%u\n",
+                                                                                 static_cast<int>(src),
+                                                                                 static_cast<unsigned>(gPcie.wifiSta->scan_seq),
+                                                                                 sFreqCnt, static_cast<unsigned>(sSsidLen));
+@@ -1641,7 +1646,7 @@ void pcieBringUpThread(void *, wait_result_t)
+                                                                 bool hasEv = gPcie.wifiHaveEvents;
+                                                                 __atomic_store_n(&gPcie.wifiLinkUp, (curConn == MT6639_CONN_UP) ? 1u : 0u, __ATOMIC_RELEASE);
+                                                                 if (timeouts != wsta.scans_timed_out) {
+-                                                                    kprintf("[XRING_MT6639] scan timeout seq=%u count=%u\n",
++                                                                    printf("[XRING_MT6639] scan timeout seq=%u count=%u\n",
+                                                                             wsta.scan_seq, wsta.scans_timed_out);
+                                                                     wifiLogDma(mops, gPcie.wifiState, "scan_timeout", wsta.scan_seq);
+                                                                     wifiLogMcuAndEmiDiag(mops, "scan_timeout");
+@@ -1678,6 +1683,17 @@ void pcieBringUpThread(void *, wait_result_t)
+                                                                     ev.link_lost(rxBatch->linkLostReason);
+                                                                 }
+ 
++                                                                /* Update live diagnostics snapshot for [JINGHU_PERF_HB] */
++                                                                xring_wifi_diag[0] = (wsta.scans_started & 0xFFFFu) | ((wsta.scans_done & 0xFFFFu) << 16u);
++                                                                xring_wifi_diag[1] = (wsta.scans_timed_out & 0xFFFFu) | ((wsta.bss_count & 0xFFFFu) << 16u);
++                                                                xring_wifi_diag[2] = (wsta.rx_frames_beacons & 0xFFFFu) | ((wsta.rx_frames_probes & 0xFFFFu) << 16u);
++                                                                xring_wifi_diag[3] = (gPcie.wifiState.rx4_pkts & 0xFFFFu) | ((gPcie.wifiState.rx6_pkts & 0xFFFFu) << 16u);
++                                                                xring_wifi_diag[4] = (wsta.nvram_results & 0xFFFFu) | ((wsta.nvram_result_errors & 0xFFFFu) << 16u);
++                                                                xring_wifi_diag[5] = (static_cast<uint32_t>(wsta.conn_state) & 0xFFu)
++                                                                                   | ((static_cast<uint32_t>(gPcie.wifiState.phy_fem_status) & 0xFFu) << 8u)
++                                                                                   | ((static_cast<uint32_t>(gPcie.wifiState.phy_cal_status) & 0xFFu) << 16u)
++                                                                                   | ((static_cast<uint32_t>(MT6639_O81A_EPAELNA_NVRAM[8]) & 0xFFu) << 24u);
++
+                                                                 /* Step D: NAPI active budget + interruptible IOLockSleepDeadline */
+                                                                 const uint32_t workDone = txSubmitted + rx4Fast + rxBatch->count;
+                                                                 const bool woken = (__atomic_exchange_n(&gPcie.wifiWakeFlag, 0u, __ATOMIC_ACQ_REL) != 0u);
+@@ -1696,15 +1712,15 @@ void pcieBringUpThread(void *, wait_result_t)
+                                                                 const uint64_t nowUs = wifiNowUs();
+                                                                 const uint64_t idleUs = (lastTrafficUs != 0ULL && nowUs >= lastTrafficUs)
+                                                                     ? (nowUs - lastTrafficUs) : 1000000ULL;
+-                                                                if (curConn == MT6639_CONN_UP && idleUs < 2000ULL) {
++                                                                if (curConn == MT6639_CONN_UP && idleUs < 250ULL) {
+                                                                     IODelay(25u);
+                                                                     continue;
+                                                                 }
+                                                                 uint32_t sleepUs = 25000u;
+-                                                                if (curConn == MT6639_CONN_UP && idleUs < 20000ULL) sleepUs = 200u;
+-                                                                else if (curConn == MT6639_CONN_UP && idleUs < 200000ULL) sleepUs = 1000u;
+-                                                                else if (curConn != MT6639_CONN_IDLE && curConn != MT6639_CONN_UP) sleepUs = 1000u;
+-                                                                else if (curConn == MT6639_CONN_UP || isScanning) sleepUs = 5000u;
++                                                                if (curConn == MT6639_CONN_UP && idleUs < 5000ULL) sleepUs = 1000u;
++                                                                else if (curConn == MT6639_CONN_UP && idleUs < 50000ULL) sleepUs = 2500u;
++                                                                else if (curConn != MT6639_CONN_IDLE && curConn != MT6639_CONN_UP) sleepUs = 2000u;
++                                                                else if (curConn == MT6639_CONN_UP || isScanning) sleepUs = 10000u;
+ 
+                                                                 if (gPcie.wifiWakeLock) {
+                                                                     IOLockLock(gPcie.wifiWakeLock);
+@@ -1935,7 +1951,13 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...)
+     va_start(ap, fmt);
+     vsnprintf(line, sizeof(line), fmt, ap);
+     va_end(ap);
+-    kprintf("[XRING_WIFI] %s\n", line);
++    static uint32_t sLogCount = 0u;
++    uint32_t idx = __atomic_fetch_add(&sLogCount, 1u, __ATOMIC_RELAXED);
++    if (idx < 220u) {
++        printf("[XRING_WIFI] %s\n", line);
++    } else {
++        kprintf("[XRING_WIFI] %s\n", line);
++    }
+ }
+ 
+ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size)
+diff --git a/drivers/XringWifi/wifi/WifiScan.h b/drivers/XringWifi/wifi/WifiScan.h
+index 02f63e6..9f78ed2 100644
+--- a/drivers/XringWifi/wifi/WifiScan.h
++++ b/drivers/XringWifi/wifi/WifiScan.h
+@@ -16,13 +16,23 @@
+ #define SHENG_WIFI_CAPS_BYTES 12u
+ // AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz, scans that name networks, and
+ // the end of a scan reported by the scan-done event.
++#define SHENG_WIFI_CAP_TKIP 1u
++#define SHENG_WIFI_CAP_WPA1 13u
+ #define SHENG_WIFI_CAP_NAMED_SCAN 22u
+ #define SHENG_WIFI_CAP_SCAN_DONE_EVENT 46u
++#define SHENG_WIFI_CAP_MFP_CAPABLE 48u
++#define SHENG_WIFI_CAP_MFP_REQUIRED 49u
+ #define SHENG_WIFI_CAP_WPA3_SAE 75u
++#define SHENG_WIFI_CAP_SAE_SHA256 76u
+ 
+ static inline void sheng_wifi_caps_fill(uint8_t caps[SHENG_WIFI_CAPS_BYTES])
+ {
+-    static const uint8_t has[] = {2, 3, 6, 9, 10, 14, 17, 19, SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT, SHENG_WIFI_CAP_WPA3_SAE};
++    static const uint8_t has[] = {
++        SHENG_WIFI_CAP_TKIP, 2, 3, 6, 9, 10, SHENG_WIFI_CAP_WPA1, 14, 17, 19,
++        SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT,
++        SHENG_WIFI_CAP_MFP_CAPABLE, SHENG_WIFI_CAP_MFP_REQUIRED,
++        SHENG_WIFI_CAP_WPA3_SAE, SHENG_WIFI_CAP_SAE_SHA256,
++    };
+     memset(caps, 0, SHENG_WIFI_CAPS_BYTES);
+     for (size_t i = 0; i < sizeof has; ++i) caps[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+ }
+@@ -86,8 +96,8 @@ static inline void sheng_wifi_scan_multiple_target(const struct sheng_wifi_scan_
+ #define SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT 0x210u
+ #define SHENG_WIFI_SCAN_MULTIPLE_CHANNELS 0x214u
+ #define SHENG_WIFI_SCAN_CHANNEL_ENTRY 12u
+-#define SHENG_WIFI_SCAN_CHANNELS_READ 64u   // entries read; a longer list is every band anyway
+-#define SHENG_WIFI_SCAN_FREQUENCIES 32u     // Ath12kWifi NW_WIFI_SCAN_FREQUENCIES_MAX
++#define SHENG_WIFI_SCAN_CHANNELS_READ 128u  // entries read (including filtered entries); a longer list is every band anyway
++#define SHENG_WIFI_SCAN_FREQUENCIES 64u     // NW_WIFI_SCAN_FREQUENCIES_MAX
+ #define SHENG_WIFI_CHANNEL_2GHZ 0x8u
+ #define SHENG_WIFI_CHANNEL_5GHZ 0x10u
+ #define SHENG_WIFI_CHANNEL_6GHZ 0x2000u
+diff --git a/drivers/XringWifi/wifi/XringWifiNet.cpp b/drivers/XringWifi/wifi/XringWifiNet.cpp
+index cd54fde..1d7f893 100644
+--- a/drivers/XringWifi/wifi/XringWifiNet.cpp
++++ b/drivers/XringWifi/wifi/XringWifiNet.cpp
+@@ -50,11 +50,13 @@ static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the
+ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
+                                            int (*kernelRequest)(unsigned long, void *, void *, uint32_t));
+ extern "C" void sheng_ethernet_wifi_link(bool up);
++extern "C" void sheng_ethernet_wifi_speed(uint64_t bps);
+ extern "C" ifnet_t sheng_ethernet_ifnet(void);
+ #else
+ #define SHENG_WIFI_ETHERNET 0
+ #endif
+ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
++extern "C" volatile uint32_t xring_wifinet_diag[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
+ extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+ 
+@@ -83,8 +85,8 @@ enum {
+   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
+   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
+   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
+-  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
+-  kAbortScan = 382, kFilterMonitorEvents = VIOLIN_WIFI_FILTER_MONITOR_EVENTS_IOC,
++  kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
++  kAbortScan = 382, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563, kFilterMonitorEvents = VIOLIN_WIFI_FILTER_MONITOR_EVENTS_IOC,
+ };
+ // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
+ // for the scan-done event.
+@@ -94,14 +96,32 @@ enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChan
+ // results of an association, as the framework numbers them
+ enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
+ 
+-// 24A446 _dispatchAsyncAssocEvent reads ten 52-byte AP records followed by
+-// result at 0x214 and its validity flag at 0x218. An empty event is unsafe.
++#if SHENG_WIFI_ETHERNET
++// 26C5035r apple80211_join_status (548 bytes): ten 52-byte AP records, retVal/ieeeStatus/reason,
++// result at 0x214, has_result at 0x218, and joined candidate MAC at 0x21c..0x221 (+2 B pad).
++struct assoc_event27 {
++  uint8_t attempts[10][52];
++  uint32_t reserved[2], reason, result, has_result;
++  uint8_t join_addr[6], join_pad[2];
++};
++static_assert(sizeof(assoc_event27) == 548 && __builtin_offsetof(assoc_event27, result) == 0x214 &&
++              __builtin_offsetof(assoc_event27, has_result) == 0x218 &&
++              __builtin_offsetof(assoc_event27, join_addr) == 0x21c, "26C5035r association event");
++enum { kBssidChangeLinkDown = 2, kBssidChangeLinkUpJoin = 3 };
++struct bssid_changed_event {
++  uint32_t reserved[6];
++  uint32_t reason;
++};
++static_assert(sizeof(bssid_changed_event) == 28 && __builtin_offsetof(bssid_changed_event, reason) == 0x18,
++              "26C5035r bssid changed event");
++#else
+ struct assoc_event27 {
+   uint8_t attempts[10][52];
+   uint32_t reserved[2], reason, result, has_result;
+ };
+ static_assert(sizeof(assoc_event27) == 540 && __builtin_offsetof(assoc_event27, result) == 0x214 &&
+               __builtin_offsetof(assoc_event27, has_result) == 0x218, "24A446 association event");
++#endif
+ 
+ using channel = sheng_wifi_channel;
+ struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };           // 4824 bytes
+@@ -163,6 +183,9 @@ struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // in
+ int gAssocResult = kAssocPending;
+ bool gAssocModern;
+ bool gJoinPending;
++uint32_t gConnectionId, gLastCleanedConnectionId;
++uint32_t gVirtualIfState[5];
++volatile uint32_t gPowerSaveMode;
+ unsigned gScanCursor, gScanning;
+ // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
+ sheng_wifi_air gAir;
+@@ -206,15 +229,25 @@ void post_link(bool up) {
+ 
+ void post_link_down(bool involuntary, int reason) {
+   post_link(false);
++  memset(&gAir, 0, sizeof gAir);
+   link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
+   post_event(kEvLinkChanged, &ev, sizeof ev);
+-  post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
++  post_event(kEvSsidChanged, nullptr, 0);
++#if SHENG_WIFI_ETHERNET
++  bssid_changed_event bev{}; bev.reason = kBssidChangeLinkDown;
++  post_event(kEvBssidChanged, &bev, sizeof bev);
++#else
++  post_event(kEvBssidChanged, nullptr, 0);
++#endif
+ }
+ void post_association_result() {
+   if (gAssocModern) {
+     assoc_event27 event{}; event.result = gAssocResult; event.has_result = 1;
+     nw_wifi_status current; nw_wifi_status_get(&current);
+     memcpy(event.attempts[0], current.bssid, 6);
++#if SHENG_WIFI_ETHERNET
++    memcpy(event.join_addr, current.bssid, 6);
++#endif
+     post_event(kEvAssocDone, &event, sizeof event);
+   } else post_event(kEvAssocDone, nullptr, 0);
+ }
+@@ -246,6 +279,7 @@ int drain_disconnect() {
+ }
+ void visible_status(nw_wifi_status &st) {
+   nw_wifi_status_get(&st);
++  if (gPower && gLinkSuppressed && st.state < NW_STA_AUTH) gLinkSuppressed = false;
+   if (!gPower || gLinkSuppressed) {
+     st.state = NW_STA_IDLE; st.ssid_len = 0; memset(st.ssid, 0, sizeof st.ssid);
+     memset(st.bssid, 0, sizeof st.bssid); st.freq_mhz = 0; st.signal_dbm = 0;
+@@ -253,7 +287,12 @@ void visible_status(nw_wifi_status &st) {
+ }
+ 
+ // ---- what the module tells us ----
+-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
++void on_scan_done() {
++  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
++  gScanCursor = 0;
++  xring_wifinet_diag[3] = ((xring_wifinet_diag[3] & 0xFFFFu) + 1u) | (xring_wifinet_diag[3] & 0xFFFF0000u);
++  post_event(kEvScanDone, nullptr, 0);
++}
+ // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
+ thread_call_t gCachedScan;
+ void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
+@@ -269,10 +308,17 @@ void on_connect_done(int result) {
+   gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
+   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+   log(6, "wifi-net: join finished: module result %d", result);
++  if (result == NW_RES_OK && ++gConnectionId == 0) gConnectionId = 1;
+   post_link(result == NW_RES_OK);
+   if (pending) post_association_result();
+   if (result == NW_RES_OK) {
+-    post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
++    post_event(kEvSsidChanged, nullptr, 0);
++#if SHENG_WIFI_ETHERNET
++    bssid_changed_event bev{}; bev.reason = kBssidChangeLinkUpJoin;
++    post_event(kEvBssidChanged, &bev, sizeof bev);
++#else
++    post_event(kEvBssidChanged, nullptr, 0);
++#endif
+     nw_wifi_status st; nw_wifi_status_get(&st);
+ #if !SHENG_WIFI_ETHERNET
+     if (gIf && st.tx_rate_100kbps > 0u) {
+@@ -289,7 +335,11 @@ void on_link_lost(int reason) {
+   post_link_down(true, reason);
+ }
+ void on_link_update(const nw_wifi_status *status) {
+-  if (!gPower || gLinkSuppressed || status->state != NW_STA_UP || status->signal_dbm >= 0) return;
++  if (!gPower || gLinkSuppressed || status->state != NW_STA_UP) return;
++#if SHENG_WIFI_ETHERNET
++  if (status->tx_rate_100kbps) sheng_ethernet_wifi_speed(static_cast<uint64_t>(status->tx_rate_100kbps) * 100000ULL);
++#endif
++  if (status->signal_dbm >= 0) return;
+   link_event event{}; event.rssi = status->signal_dbm;
+   event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;
+   post_event(kEvLinkChanged, &event, sizeof event);
+@@ -399,11 +449,22 @@ void flush_rx() {
+     gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
+     struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
+     const uint64_t began = rx_now();
++#if SHENG_WIFI_ETHERNET
++    const errno_t error = ifnet_input(gIf, packets, nullptr);
++    (void)inc;
++#else
+     const errno_t error = ifnet_input(gIf, packets, &inc);
++#endif
+     gRxTime.input += rx_now() - began;
+     gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
+     gRxBatchSizes[count >= 64 ? 6 : count >= 32 ? 5 : count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0]++;
+-    if (error) { gRxErrors += count; gRxLastError = error; } else gRxFrames += count;
++    if (error) { gRxErrors += count; gRxLastError = error; }
++    else {
++#if SHENG_WIFI_ETHERNET
++      ifnet_stat_increment_in(gIf, count, bytes, 0);
++#endif
++      gRxFrames += count;
++    }
+   }
+   // The spare packets of a refill (at most 15) wait for the next batch instead of being freed and allocated again around every
+   // batch of a few frames. They are parked where the traffic thread finds them: it frees them when a second passes without a batch.
+@@ -478,13 +539,9 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
+   note_frame(frame, held, false);
+   if (gRxProfile) note_order(frame, held);
+   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
++  // Deliver inbound Ethernet frames to /dev/bpf before stripping the 14-byte header (IPConfiguration ARP check).
++  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
+   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
+-#if !SHENG_WIFI_ETHERNET
+-  // XNU's dlil_input_packet_list_common does not invoke bpf_tap_in automatically for custom ifnets.
+-  // Tap DLT_EN10MB here (like if_vlan/if_fake) so IPConfiguration's /dev/bpf ARP reachability check
+-  // receives gateway ARP replies immediately instead of timing out for ~55 s with a blank Router.
+-  bpf_tap_in(gIf, DLT_EN10MB, m, mbuf_pkthdr_header(m), 14);
+-#endif
+   mbuf_setnextpkt(m, nullptr);
+   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
+   gRxTail = m; gRxPendingPackets++; gRxPendingBytes += static_cast<uint32_t>(length);
+@@ -507,11 +564,20 @@ errno_t if_output(ifnet_t, mbuf_t m) {
+     if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
+     else note_packet(m, length, mbuf_read, true);
+     // A refused frame is counted (the traffic line shows the count); the first ones are also written out.
+-    if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) { if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)"); }
+-    else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;}
++    if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) {
++      if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)");
++      mbuf_freem(m);
++      if (gIf) ifnet_stat_increment_out(gIf, 0, 0, 1);
++      return ENOBUFS;
++    } else {
++      if (gIf) ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0);
++      sheng_wifi_wake();
++      return 0;
++    }
+   }
+   mbuf_freem(m);
+-  return 0;
++  if (gIf) ifnet_stat_increment_out(gIf, 0, 0, 1);
++  return EINVAL;
+ }
+ void if_event_stub(ifnet_t, const struct kev_msg *) {}
+ #if SHENG_WIFI_ETHERNET
+@@ -602,6 +668,12 @@ int apple80211(bool set, apple80211req &rq) {
+   nw_wifi_status st; visible_status(st);
+   const int type = rq.req_type;
+   if (!set && type == kChannelsInfo) {
++#if SHENG_WIFI_ETHERNET
++    // macOS 27.3 (26C5035r): IO80211 passes 0x2720 B buffer and reads uint16_t count at +0xc.
++    // Returning version=1, count=0 yields an empty list cleanly (matches UniXNU-sheng/package/WifiNet.cpp).
++    const uint32_t hdr[4] = { 1, 0, 0, 0 };
++    return copy_out(rq, hdr, sizeof hdr);
++#else
+     if (!rq.req_data || rq.req_len < VIOLIN_WIFI_CHANNEL_INFO_SIZE) return EINVAL;
+     auto *info = static_cast<uint8_t *>(IOMallocData(VIOLIN_WIFI_CHANNEL_INFO_SIZE));
+     if (!info) return ENOMEM;
+@@ -609,6 +681,7 @@ int apple80211(bool set, apple80211req &rq) {
+     const int error = answer_bytes(rq, info, VIOLIN_WIFI_CHANNEL_INFO_SIZE);
+     IOFreeData(info, VIOLIN_WIFI_CHANNEL_INFO_SIZE);
+     return error;
++#endif
+   }
+   // Most requests fit in this buffer; only channel information needs 0x2720 bytes.
+   union Out { uint8_t raw[5120]; channels_list chans; scan_result res; };
+@@ -622,19 +695,41 @@ int apple80211(bool set, apple80211req &rq) {
+     switch (type) {
+     case kPower: {
+       uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT;
+-      gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]);
++      const bool next = in[2] != 0;
++      gUserJoin = true;
++      xring_wifinet_diag[5] = ((xring_wifinet_diag[5] & 0xFFFFu) + 1u) | (xring_wifinet_diag[5] & 0xFFFF0000u);
++      nw_wifi_status raw; nw_wifi_status_get(&raw);
++      char pname[32] = {}; proc_selfname(pname, sizeof pname);
++      if (next == gPower && (!next || raw.state != NW_STA_OFF)) {
++        log(6, "wifi-net: power set %u (unchanged, state %u, p=%s, in=%x,%x,%x,%x)", in[2], raw.state, pname, in[0], in[1], in[2], in[3]);
++        post_event(kEvPowerChanged, nullptr, 0);
++        return 0;
++      }
++      gPower = next; log(6, "wifi-net: power set %u (p=%s, in=%x,%x,%x,%x)", in[2], pname, in[0], in[1], in[2], in[3]);
+       if (!gPower) {
+         if (gCachedScan) thread_call_cancel(gCachedScan);
+         __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+         memset(&gAir, 0, sizeof gAir);
+         disconnect_user();
++      } else {
++        gLinkSuppressed = false;
+       }
+-      nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
++      nw_wifi_power(gPower); sheng_wifi_wake();
++      if (gPower) {
++        for (unsigned waited = 0; waited < 500; waited += 10) {
++          nw_wifi_status cur; nw_wifi_status_get(&cur);
++          if (cur.state != NW_STA_OFF) break;
++          sheng_wifi_wake();
++          IOSleep(10);
++        }
++      }
++      post_event(kEvPowerChanged, nullptr, 0); return 0; }
+     case kScanReq: case kScanReqMultiple: {
+       if (!gPower) return ENETDOWN;
+       if (gLinkSuppressed) {
+         nw_wifi_status current; nw_wifi_status_get(&current);
+         if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
++        gLinkSuppressed = false;
+       }
+       // The channels asked for go with it (WifiScan.h sheng_wifi_scan_frequencies): every band took longer than the scan is waited for.
+       uint32_t ssidLength = 0, scanType = 0, frequencies = 0, mhz[SHENG_WIFI_SCAN_FREQUENCIES]; const uint8_t *ssid = nullptr;
+@@ -648,10 +743,10 @@ int apple80211(bool set, apple80211req &rq) {
+         // Names the networks (WifiScan.h): what airportd sends for a saved network it counts as hidden. The names stay in out.raw,
+         // behind the channels read.
+         const uint32_t copied = SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
+-        static_assert(0x600 >= SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY &&
+-                      0x600 + sizeof(sheng_wifi_scan_multiple) <= sizeof(Out), "parsed names fit behind the request");
++        static_assert(0x900 >= SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY &&
++                      0x900 + sizeof(sheng_wifi_scan_multiple) <= sizeof(Out), "parsed names fit behind the request");
+         if (copy_in(rq, out.raw, copied)) return EFAULT;
+-        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x600);
++        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x900);
+         const uint32_t held = rq.req_len < copied ? rq.req_len : copied;
+         const int bad = sheng_wifi_scan_multiple_parse(out.raw, held, names);
+         if (!bad) frequencies = sheng_wifi_scan_frequencies(out.raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);
+@@ -661,6 +756,10 @@ int apple80211(bool set, apple80211req &rq) {
+       const int totalBss = nw_wifi_bss_count();
+       const int freshBss = fresh_bss_count();
+       { static unsigned said; if (said++ < 32) log(6, "wifi-net: scan request: scan type %u, ssid length %u, freqs %u, fresh %d/%d held", scanType, ssidLength, frequencies, freshBss, totalBss); }
++#if SHENG_WIFI_ETHERNET
++      // macOS 27.3 (26C5035r): scan type 3 asks for held results synchronously without waiting for kEvScanDone.
++      if (scanType == kScanTypeCached && freshBss > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
++#endif
+       // iPadOS 27 (24A446) waits for kEvScanDone (event 10) on EVERY scan type (including type 3
+       // APPLE80211_SCAN_TYPE_FAST) when SHENG_WIFI_CAP_SCAN_DONE_EVENT (bit 46) is advertised, and
+       // never calls kScanResult (11) without it. Decide between on-air scan and async cached event.
+@@ -716,8 +815,38 @@ int apple80211(bool set, apple80211req &rq) {
+       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
+       return r ? EINVAL : 0; }
+     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
+-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
++    case kPowerSave: {
++      uint32_t mode = 0;
++      if (rq.req_len >= 8 && rq.req_data) {
++        uint32_t v[2] = {};
++        if (copy_in(rq, v, sizeof v)) return EFAULT;
++        mode = v[1];
++      } else if (rq.req_len >= 4 && rq.req_data) {
++        if (copy_in(rq, &mode, sizeof mode)) return EFAULT;
++      } else {
++        mode = static_cast<uint32_t>(rq.req_val);
++      }
++      if (mode > 7u) return EINVAL;
++      __atomic_store_n(&gPowerSaveMode, mode, __ATOMIC_RELEASE);
++      return 0; }
++    case kScanCacheClear: memset(&gAir, 0, sizeof gAir); return 0;
++    case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
+     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
++    case kVirtualIfState: {
++      if (rq.req_len != sizeof gVirtualIfState || !rq.req_data) return EINVAL;
++      uint32_t vif[5] = {};
++      if (copy_in(rq, vif, sizeof vif)) return EFAULT;
++      memcpy(gVirtualIfState, vif, sizeof gVirtualIfState);
++      return 0; }
++    case kProtocolCleanupComplete: {
++      uint32_t id = 0;
++      if (rq.req_len >= sizeof id && rq.req_data) {
++        if (copy_in(rq, &id, sizeof id)) return EFAULT;
++      } else {
++        id = static_cast<uint32_t>(rq.req_val);
++      }
++      gLastCleanedConnectionId = id;
++      return 0; }
+     case kFilterMonitorEvents: {
+       if (!violin_wifi_filter_monitor_events_len_ok(rq.req_len)) return EINVAL;
+       violin_wifi_filter_monitor_events filter{};
+@@ -727,13 +856,21 @@ int apple80211(bool set, apple80211req &rq) {
+     }
+   }
+   switch (type) {
+-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24);
++  case kPower: {
++    const uint32_t on = (gPower && st.state != NW_STA_OFF) ? 1u : 0u;
++    static int lastPowerGet = -1;
++    if (static_cast<int>(on) != lastPowerGet) {
++      lastPowerGet = static_cast<int>(on);
++      log(6, "wifi-net: power get -> %u (gPower=%u raw_state=%u)", on, gPower ? 1u : 0u, st.state);
++    }
++    w[0] = 1; w[1] = 1; w[2] = on; return copy_out(rq, w, 24);
++  }
+   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
+   case kOpMode: return answer_value(rq, 1);   // station
+   case kAuthType: {
+     const uint32_t upper = st.state == NW_STA_UP ? st.auth_upper : (gKeyed ? NW_WIFI_AUTH_WPA2_PSK : NW_WIFI_AUTH_NONE);
+     w[0] = 1; w[1] = 1; w[2] = upper; w[3] = 0; return copy_out(rq, w, 16); }
+-  case kPowerSave: return answer_value(rq, 0);
++  case kPowerSave: return answer_value(rq, __atomic_load_n(&gPowerSaveMode, __ATOMIC_ACQUIRE));
+   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
+   case kPhyMode: {
+     const uint32_t supported = 0x1u | NW_WIFI_PHY_11A | NW_WIFI_PHY_11B | NW_WIFI_PHY_11G |
+@@ -755,17 +892,32 @@ int apple80211(bool set, apple80211req &rq) {
+     violin_wifi_fill_rssi_bounds(&bounds);
+     return copy_out(rq, &bounds, sizeof bounds); }
+   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
++  case kMcs: return answer_value(rq, 0);
+   case kTxPower: return answer_value(rq, 15);
+   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN7850"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
+   case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
+   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
+   case kSupportedChannels: case kHwSupportedChannels: {
+     out.chans.version = 1;
++#if SHENG_WIFI_ETHERNET
++    static const uint16_t kMacFreqs[] = {
++      2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
++      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
++      5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
++      5745, 5765, 5785, 5805, 5825,
++    };
++    out.chans.count = sizeof(kMacFreqs) / sizeof(kMacFreqs[0]);
++    for (unsigned i = 0; i < out.chans.count; ++i) {
++      fill_channel(out.chans.list[i], kMacFreqs[i]);
++      out.chans.list[i].flags |= 0x80;
++    }
++#else
+     out.chans.count = violin_wifi_frequency_count(st.channels > 22u);
+     for (unsigned i = 0; i < out.chans.count; ++i) {
+       fill_channel(out.chans.list[i], violin_wifi_frequencies[i]);
+       out.chans.list[i].flags |= 0x80;
+     }
++#endif
+     return copy_out(rq, &out.chans, sizeof out.chans); }
+   case kScanResult: {
+     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
+@@ -786,6 +938,14 @@ int apple80211(bool set, apple80211req &rq) {
+       return copy_out(rq, &out.res, sizeof out.res);
+     }
+     return ENOENT; }
++  case kDeviceTypeInDhcpAllow: {
++    if (rq.req_len == 0 || !rq.req_data) { rq.req_val = 0; return 0; }
++    const uint32_t allow = 0;
++    return copy_out(rq, &allow, sizeof allow); }
++  case kConnectionId: {
++    const uint32_t id = st.state == NW_STA_UP ? gConnectionId : 0;
++    if (rq.req_len == 0 || !rq.req_data) { rq.req_val = static_cast<int32_t>(id); return 0; }
++    return copy_out(rq, &id, sizeof id); }
+   default: return EOPNOTSUPP;
+   }
+ }
+@@ -798,19 +958,40 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
+     apple80211req *rq = static_cast<apple80211req *>(data);
+     if (ifp != kKernelRequest) rq->req_kernel = 0;   // the caller of an ioctl owns those bytes
+     const uint32_t len = rq->req_len; const int32_t val = rq->req_val;
+-    int e = apple80211(cmd == SIOCSA80211, *rq);
+-    // every request with its answer, for the first few hundred; then a type's first one only
+-    static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
+-    if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
+-    const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate;
+-    if (joinState) {
+-      nw_wifi_status current; visible_status(current);
+-      log(6, "wifi-net: state op %d %c ret %d sta %u pending %u res %d rssi %d", type,
+-          cmd == SIOCSA80211 ? 'S' : 'G', e, current.state,
+-          __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE), gAssocResult, current.signal_dbm);
++    const int e = apple80211(cmd == SIOCSA80211, *rq);
++    const bool isSet = (cmd == SIOCSA80211);
++    const int type = rq->req_type;
++    xring_wifinet_diag[0] = xring_wifinet_diag[0] + 1u;
++    xring_wifinet_diag[4] = (static_cast<uint32_t>(type) & 0x7FFFu) | (isSet ? 0x8000u : 0u) | ((static_cast<uint32_t>(e) & 0xFFFFu) << 16u);
++    if (isSet && (type == kScanReq || type == kScanReqMultiple)) {
++      uint32_t c = (xring_wifinet_diag[1] & 0xFFFFu) + 1u;
++      uint32_t ok = (xring_wifinet_diag[1] >> 16u) + (e == 0 ? 1u : 0u);
++      xring_wifinet_diag[1] = (c & 0xFFFFu) | ((ok & 0xFFFFu) << 16u);
++      if (e != 0) xring_wifinet_diag[3] = (xring_wifinet_diag[3] & 0xFFFFu) | ((static_cast<uint32_t>(e) & 0xFFFFu) << 16u);
++    } else if (!isSet && type == kScanResult) {
++      uint32_t c = (xring_wifinet_diag[2] & 0xFFFFu) + 1u;
++      uint32_t ok = (xring_wifinet_diag[2] >> 16u) + (e == 0 ? 1u : 0u);
++      xring_wifinet_diag[2] = (c & 0xFFFFu) | ((ok & 0xFFFFu) << 16u);
++    } else if (isSet && type == kAssociate) {
++      xring_wifinet_diag[5] = (xring_wifinet_diag[5] & 0xFFFFu) | ((((xring_wifinet_diag[5] >> 16u) + 1u) & 0xFFFFu) << 16u);
++    }
++    static uint32_t gLoggedSet[640 / 32], gLoggedGet[640 / 32];
++    static unsigned shown, scanResShown;
++    uint32_t *bm = isSet ? gLoggedSet : gLoggedGet;
++    const bool first = (type >= 0 && type < 640) ? !(bm[type / 32] & (1u << (type % 32))) : (shown < 40);
++    if (type >= 0 && type < 640) bm[type / 32] |= (1u << (type % 32));
++    const bool scanOp = (isSet && (type == kScanReq || type == kScanReqMultiple)) ||
++                        (!isSet && type == kScanResult && scanResShown++ < 10);
++    const bool important = first || isSet || scanOp || type == kAssociate || type == kAssociateResult || type == kDisassociate ||
++                           (isSet && type == kPower) || type == kSupportedChannels || type == kHwSupportedChannels ||
++                           type == kChannelsInfo || type == kCountryCode;
++    if (important && shown < 200) {
++      ++shown;
++      char pname[32] = {}; proc_selfname(pname, sizeof pname);
++      log(6, "wifi-net: req#%u %s[%s] t=%d %s len=%u val=%d -> %d (out_len=%u out_val=%d)",
++          shown, ifp == kKernelRequest ? "uc" : "ioctl", pname, type, isSet ? "S" : "G",
++          len, val, e, rq->req_len, rq->req_val);
+     }
+-    // (uc: through the interface's user client, which hands the caller this result; ioctl: the caller sees -1 and errno)
+-    if (shown < 300 || first || joinState) { ++shown; log(6, "wifi-net: request %u: %s type %d %s len %u val %d -> %d (len %u val %d)", shown, ifp == kKernelRequest ? "uc" : "ioctl", type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
+     return e;
+   }
+   case SIOCGIFMEDIA: {
+@@ -1027,7 +1208,7 @@ void trafficLog(void *, wait_result_t) {
+           static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
+     }
+     if (st.state != NW_STA_UP) continue;
+-    check_input(); if (second % 10 == 0) log_traffic();
++    check_input(); if (second % 60 == 0) log_traffic();
+   }
+ }
+ 
+diff --git a/drivers/XringWifi/wifi/nw_abi.h b/drivers/XringWifi/wifi/nw_abi.h
+index f48b99a..326e67e 100644
+--- a/drivers/XringWifi/wifi/nw_abi.h
++++ b/drivers/XringWifi/wifi/nw_abi.h
+@@ -87,7 +87,7 @@ void nw_wifi_set_events(const struct nw_wifi_events *ev);
+ int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
+ /* As nw_wifi_scan, on the given channels (MHz) only; none (count 0) is every supported channel. -EINVAL above
+  * NW_WIFI_SCAN_FREQUENCIES_MAX: the caller scans every channel instead. */
+-#define NW_WIFI_SCAN_FREQUENCIES_MAX 32
++#define NW_WIFI_SCAN_FREQUENCIES_MAX 64
+ int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count);
+ int nw_wifi_bss_count(void);
+ int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success; age_ms is taken at this call: the time since the

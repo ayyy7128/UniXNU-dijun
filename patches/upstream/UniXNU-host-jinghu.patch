@@ -1,0 +1,127 @@
+diff --git a/drivers/AppleKeyStoreState b/drivers/AppleKeyStoreState
+--- a/drivers/AppleKeyStoreState
++++ b/drivers/AppleKeyStoreState
+@@ -1 +1 @@
+-Subproject commit f08daaacce161c5eb462c5fc29fc3aded248e1a9
++Subproject commit f08daaacce161c5eb462c5fc29fc3aded248e1a9-dirty
+diff --git a/drivers/GopFramebuffer b/drivers/GopFramebuffer
+--- a/drivers/GopFramebuffer
++++ b/drivers/GopFramebuffer
+@@ -1 +1 @@
+-Subproject commit c24022f03d812b2d7637825fe3e91896d6bba100
++Subproject commit c24022f03d812b2d7637825fe3e91896d6bba100-dirty
+diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-addon-sbin.patch b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-addon-sbin.patch
+index d426fde..2baec94 100644
+--- a/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-addon-sbin.patch
++++ b/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-addon-sbin.patch
+@@ -35,7 +35,7 @@ index 06b8985..af3fdca 100644
+ +static void
+ +native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch)
+ +{
+-+	static const char *const binds[][2] = {{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}};
+++	static const char *const binds[][2] = {{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}, {"/private/var/ngpu/libexec", "/usr/libexec"}};
+ +	int status = 0;
+ +	for (size_t i = 0; i < sizeof(binds) / sizeof(binds[0]); ++i) {
+ +		vnode_t directory = NULLVP;
+diff --git a/profiles/os/macos-27.3-26C5035r/profile.toml b/profiles/os/macos-27.3-26C5035r/profile.toml
+index 9fd2f06..bdd9b72 100644
+--- a/profiles/os/macos-27.3-26C5035r/profile.toml
++++ b/profiles/os/macos-27.3-26C5035r/profile.toml
+@@ -59,7 +59,7 @@
+ # com.apple.driver.AppleTopCaseDriverV2 is a codeless kext whose IOKitPersonalities bind built-in FIFO/MTP HID trackpads
+ # to AppleMultitouchDevice / AppleMultitouchTrackpadHIDEventDriver. XnuPrelink prunes its personalities targeting unprelinked
+ # kexts (such as AppleActuatorDriver and AppleUSBTopCaseDriver) so IOKit matching never stalls on absent bundles.
+-"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleCredentialManager", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.filesystems.hfs.kext", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.security.quarantine", "com.apple.AppleSystemPolicy", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOTimeSyncFamily", "com.apple.plugin.IOgPTPPlugin", "com.apple.driver.AppleDiskImages2", "com.apple.driver.DiskImages", "com.apple.driver.DiskImages.FileBackingStore", "com.apple.driver.DiskImages.KernelBacked", "com.apple.driver.DiskImages.RAMBackingStore", "com.apple.driver.DiskImages.ReadWriteDiskImage", "com.apple.driver.DiskImages.UDIFDiskImage", "com.apple.driver.AppleMultitouchDriver", "com.apple.iokit.IONetworkingFamily", "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux", "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub", "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice", "com.apple.iokit.IOBluetoothFamily", "com.apple.iokit.IO80211Family", "com.apple.iokit.EndpointSecurity", "com.apple.driver.AppleHIDKeyboard", "com.apple.driver.AppleTopCaseHIDEventDriver", "com.apple.driver.AppleInputDeviceSupport", "com.apple.iokit.IOGraphicsFamily", "com.apple.driver.driverkit.serial", "com.apple.UVCService", "com.apple.driver.AppleFDEKeyStore", "com.apple.filesystems.lifs", "com.apple.kec.Compression", "com.apple.kext.triggers", "com.apple.filesystems.smbfs", "com.apple.driver.FairPlayIOKit", "com.apple.driver.AppleTopCaseDriverV2", "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC", "!com.apple.driver.AppleSEPManager", "!com.apple.driver.IOSlaveProcessor"]
++"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.filesystems.hfs.kext", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.security.quarantine", "com.apple.AppleSystemPolicy", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOTimeSyncFamily", "com.apple.plugin.IOgPTPPlugin", "com.apple.driver.AppleDiskImages2", "com.apple.driver.DiskImages", "com.apple.driver.DiskImages.FileBackingStore", "com.apple.driver.DiskImages.KernelBacked", "com.apple.driver.DiskImages.RAMBackingStore", "com.apple.driver.DiskImages.ReadWriteDiskImage", "com.apple.driver.DiskImages.UDIFDiskImage", "com.apple.driver.AppleMultitouchDriver", "com.apple.iokit.IONetworkingFamily", "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux", "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub", "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice", "com.apple.iokit.IOBluetoothFamily", "com.apple.iokit.IO80211Family", "com.apple.iokit.EndpointSecurity", "com.apple.driver.AppleHIDKeyboard", "com.apple.driver.AppleTopCaseHIDEventDriver", "com.apple.driver.AppleInputDeviceSupport", "com.apple.iokit.IOGraphicsFamily", "com.apple.driver.driverkit.serial", "com.apple.UVCService", "com.apple.driver.AppleFDEKeyStore", "com.apple.filesystems.lifs", "com.apple.kec.Compression", "com.apple.kext.triggers", "com.apple.filesystems.smbfs", "com.apple.driver.FairPlayIOKit", "com.apple.driver.AppleTopCaseDriverV2", "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC", "!com.apple.driver.AppleCredentialManager", "!com.apple.driver.AppleSEPManager", "!com.apple.driver.IOSlaveProcessor"]
+ # _amfi_register_mac_policy: calls _initializeAppleMobileFileIntegrity and returns 0. AMFI __start does not
+ # register the policy; the kernel patch calls this routine early.
+ "early_security_init" = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe0009840dd4"
+diff --git a/scripts/linux/prepare-xnu.py b/scripts/linux/prepare-xnu.py
+index efef7a6..48e21ac 100755
+--- a/scripts/linux/prepare-xnu.py
++++ b/scripts/linux/prepare-xnu.py
+@@ -8,6 +8,7 @@
+ 
+ Each rewrite checks whether it is still needed, so both modes can run on every build.
+ """
++import os
+ from pathlib import Path
+ import shutil
+ import subprocess
+@@ -87,6 +88,18 @@ def rewrite_sources():
+         tool.write_text(text)
+         info('patched SETUP/kextsymboltool/kextsymboltool.c: lseek() on /dev/null is not a write error')
+ 
++    # Upstream LLVM 24 supports 3-arg __ptrauth; Apple Clang's 4th "authenticates-null-values"
++    # modifier is not accepted yet. Rewrite the two macOS 27 header macros to 3-arg __ptrauth.
++    for rel in ('libkern/os/base.h', 'iokit/IOKit/IOCircularDataQueueImplementation.h'):
++        hdr = XNU / rel
++        if hdr.is_file():
++            htxt = hdr.read_text()
++            if ', "authenticates-null-values"' in htxt:
++                hdr.write_text(htxt.replace(', "authenticates-null-values"', ''))
++                info(f'patched {rel}: dropped Apple-only 4th __ptrauth arg for upstream clang')
++                for stamp in FAKEROOT.glob('.xnu-*-headers'):
++                    stamp.unlink(missing_ok=True)
++
+     (FAKEROOT / 'usr/include').mkdir(parents=True, exist_ok=True)
+     shutil.copyfile(HERE / 'TargetConditionals.h', FAKEROOT / 'usr/include/TargetConditionals.h')
+ 
+@@ -120,7 +133,9 @@ def build_cc_kext():
+     objects.mkdir(parents=True, exist_ok=True)
+     out.parent.mkdir(parents=True, exist_ok=True)
+     for name in PROFILE_SOURCES:
+-        subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-arch', 'arm64', '-isysroot', FAKEROOT,
++        arch = os.environ.get('UNIXNU_XNU_ARCH', 'arm64')
++        ios_ver = os.environ.get('UNIXNU_IOS_VERSION', '17.0')
++        subprocess.run(['xcrun', 'clang', '-target', f'{arch}-apple-ios{ios_ver}', '-arch', arch, '-isysroot', FAKEROOT,
+                         '-mkernel', '-DKERNEL_USE', '-O3', '-fPIC', '-w',
+                         '-I', rt / 'include', '-I', FAKEROOT / 'System/Library/Frameworks/Kernel.framework/Headers',
+                         '-idirafter', src / 'Libc/include', '-idirafter', XNU / 'libsyscall/wrappers',
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+index 5ce3317..764afe8 100644
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -423,8 +423,8 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
+         if 'unixnu,cluster-type' in entry.properties:
+             # XNU reads the cluster type as an integer character: 'E' or 'P'.
+             kind = entry.strings('unixnu,cluster-type')
+-            if kind not in (['E'], ['P']):
+-                raise Error(f'{entry.name}: unixnu,cluster-type must be "E" or "P"')
++            if kind not in (['E'], ['M'], ['P']):
++                raise Error(f'{entry.name}: unixnu,cluster-type must be "E", "M", or "P"')
+             properties.append(('cluster-type', struct.pack('<I', ord(kind[0]))))
+         cpu_nodes.append(node(f'cpu{len(cpu_nodes)}', properties))
+     if not cpu_nodes:
+diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
+index 43e7a3d..0bc09d3 100644
+--- a/scripts/unixnu/kernel.py
++++ b/scripts/unixnu/kernel.py
+@@ -112,13 +112,24 @@ def linux_env(ctx):
+         if not path.exists():
+             raise Error(f'{path} missing; run "sudo scripts/linux/setup-toolchain.py {toolchain}"')
+     fakeroot = ctx.tree / '.cache/fakeroot'
++    arch = 'arm64'
++    ios_ver = '17.0'
++    if ctx and ctx.schema_version == 2:
++        arch = load_toml(ctx.profile_roots['arch'] / 'profile.toml').get('arch', {}).get('name', 'arm64')
++        ios_ver = ctx.board.get('os', {}).get('ios_version', '17.0')
++    extra_flags = '-mllvm -disable-atexit-based-global-dtor-lowering'
++    if arch == 'arm64e':
++        extra_flags = (
++            '-fptrauth-function-pointer-type-discrimination '
++            '-mllvm -disable-atexit-based-global-dtor-lowering'
++        )
+     return {'PATH': os.pathsep.join([str(clt / 'bin'), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
+             'LC_ALL': 'C', 'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),
+             'XNU_TOOLCHAIN_BIN': f'{clt / "bin"} {xctoolchain / "bin"}',
+-            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',
++            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': ios_ver,
+             'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),
+-            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',
+-            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',
++            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': f'{arch}-apple-ios{ios_ver}',
++            'CROSS_EXTRA_FLAGS': extra_flags,
+             'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}
+ 
+ 

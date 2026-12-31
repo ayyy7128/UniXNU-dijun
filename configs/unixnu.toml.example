@@ -1,0 +1,35 @@
+version = 1
+[boot]
+timeout = 3
+default = "xnu"
+[kits]
+autoload = false
+[storage]
+# Replace with your device's dedicated macOS partition GPT name and LBA range on LUN2 (sdc, 4096 B LBA).
+# O1 Multiboot Deployer fills these placeholders dynamically from the live GPT table.
+partition = "{{PARTITION}}"
+first_lba = {{FIRST_LBA}}
+last_lba = {{LAST_LBA}}
+lba_bytes = {{LBA_BYTES}}
+[[entry]]
+id = "xnu"
+title = "macOS 27.3 (dijun)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+args = "serial=3 debug=0x14e -no_slto_panic wdt=-1 use_contiguous_hint=0 kt_fixed_zones=120 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 kernel_stack_pages=2 cpus=10 smp=1 armcpu-self-ipi=1 violin_ramoops=1 timebase-hz=24000000 timebase-user=1 cs-lazy=1 boot-payload-release=1 xring-ufs-data=2 xring-ufs-esp=1 acm_fastsim=1 native-source-storage=1 ethernet=1 xring-pcie=1 wifi-hw-csum=0 bluetooth=1 xring-mali=1 gpu-addon=1 gpu-bundle-system=1 mali-native-v2=1 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 gop-timed-present=1 offline-legacy-phase=4 offline-key-events=1 offline-hid-input=1 offline-hid-home=1 touch-hid=1 touch=1 usb=1 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 apfs-boot-shim=1 vsync=120 vsync-fixed=1 early-retire=1"
+[[entry]]
+id = "safe"
+title = "macOS 27.3 Safe (dijun)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+args = "serial=3 debug=0x14e -no_slto_panic wdt=-1 use_contiguous_hint=0 kt_fixed_zones=120 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 kernel_stack_pages=2 cpus=10 smp=1 armcpu-self-ipi=1 violin_ramoops=1 timebase-hz=24000000 timebase-user=1 cs-lazy=1 boot-payload-release=1 xring-ufs-data=2 acm_fastsim=1 native-source-storage=1 ethernet=1 xring-pcie=1 wifi-hw-csum=0 xring-mali=1 gpu-addon=1 gpu-bundle-system=1 mali-native-v2=1 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 gop-timed-present=1 offline-legacy-phase=4 offline-key-events=1 touch=0 xdvfs=0 jinghu-backlight=0 jinghu-fast-fb=0 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 apfs-boot-shim=1 vsync=120 vsync-fixed=1 early-retire=1"
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"
