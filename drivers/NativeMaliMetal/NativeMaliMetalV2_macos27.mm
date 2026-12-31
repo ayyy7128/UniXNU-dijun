@@ -142,6 +142,14 @@ bool isHeavyGpuAppProcess() {
            strcmp(prog, "App Store") == 0 ||
            strcmp(prog, "Music") == 0 ||
            strcmp(prog, "QuickTime Player") == 0 ||
+           strcmp(prog, "replayd") == 0 ||
+           strcmp(prog, "screencapture") == 0 ||
+           strcmp(prog, "screencaptureui") == 0 ||
+           strcmp(prog, "VTEncoderXPCService") == 0 ||
+           strcmp(prog, "VTDecoderXPCService") == 0 ||
+           strcmp(prog, "Freeform") == 0 ||
+           strcmp(prog, "QQ") == 0 ||
+           strstr(prog, "Microsoft Edge") != nullptr ||
            strstr(prog, "Chrome") != nullptr ||
            strstr(prog, "Electron") != nullptr ||
            strcmp(prog, "VLC") == 0 ||
@@ -2074,8 +2082,142 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
 @implementation NMV2Event
 @end
 
+@interface MTLSharedEventHandle (NMV2SharedEventPrivate)
+- (instancetype)initWithSharedEvent:(id)event;
+- (mach_port_t)eventPort;
+@end
+
+@interface MTLSharedTextureHandle (NMV2SharedTextureHandleSPI)
+- (instancetype)initWithIOSurface:(IOSurfaceRef)ioSurface label:(NSString *)label;
+@end
+
+@protocol NMV2IOSurfaceSharedEventProtocol <NSObject>
+@optional
+- (instancetype)initWithOptions:(uint64_t)options;
+- (instancetype)initWithMachPort:(mach_port_t)machPort;
+@property (readonly) mach_port_t eventPort;
+@property (readonly) uint64_t globalTraceObjectID;
+@property uint64_t signaledValue;
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)ms;
+- (void)notifyListener:(id)listener atValue:(uint64_t)value block:(void (^)(id event, uint64_t value))block;
+@end
+
+@protocol NMV2IOSurfaceSharedEventListenerProtocol <NSObject>
+@optional
+- (instancetype)initWithDispatchQueue:(dispatch_queue_t)dispatchQueue;
+@end
+
+static char kNMV2IosSharedEventListenerKey;
+static std::mutex gIosSharedEventListenerMu;
+static id nmv2IosurfaceListenerFor(MTLSharedEventListener *listener, dispatch_queue_t q) {
+    Class lCls = NSClassFromString(@"IOSurfaceSharedEventListener");
+    if (!lCls || ![lCls instancesRespondToSelector:@selector(initWithDispatchQueue:)]) {
+        return nil;
+    }
+    if (!listener) {
+        static id sDefaultIosListener = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            dispatch_queue_t defQ = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+            sDefaultIosListener = [(id<NMV2IOSurfaceSharedEventListenerProtocol>)[lCls alloc]
+                initWithDispatchQueue:defQ];
+        });
+        return sDefaultIosListener;
+    }
+    {
+        std::lock_guard<std::mutex> lk(gIosSharedEventListenerMu);
+        id existing = objc_getAssociatedObject(listener, &kNMV2IosSharedEventListenerKey);
+        if (existing) return existing;
+    }
+    id created = [(id<NMV2IOSurfaceSharedEventListenerProtocol>)[lCls alloc] initWithDispatchQueue:q];
+    if (!created) return nil;
+    std::lock_guard<std::mutex> lk(gIosSharedEventListenerMu);
+    id chosen = objc_getAssociatedObject(listener, &kNMV2IosSharedEventListenerKey);
+    if (!chosen) {
+        objc_setAssociatedObject(listener, &kNMV2IosSharedEventListenerKey, created,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        chosen = created;
+    }
+    return chosen;
+}
+
+/* Cross-process IOSurfaceSharedEvent-backed NmMaliSharedEvent (matches UniXNU NativeAdrenoMetalV2).
+ * Enables real cross-process GPU synchronization between WindowServer <-> Apps <-> replayd/SCK. */
+class NmIosurfaceSharedEvent final : public NmMaliSharedEvent {
+public:
+    explicit NmIosurfaceSharedEvent(id iosEv) : ios_ev_(iosEv) {
+        if (!ios_ev_) {
+            Class cls = NSClassFromString(@"IOSurfaceSharedEvent");
+            if (cls) ios_ev_ = [[cls alloc] init];
+        }
+        if (ios_ev_ && [ios_ev_ respondsToSelector:@selector(signaledValue)]) {
+            const uint64_t v = [(id<NMV2IOSurfaceSharedEventProtocol>)ios_ev_ signaledValue];
+            value_.store(v, std::memory_order_release);
+        }
+    }
+
+    id iosurface_event() const { return ios_ev_; }
+
+    mach_port_t event_port() const {
+        if (ios_ev_ && [ios_ev_ respondsToSelector:@selector(eventPort)]) {
+            return [(id<NMV2IOSurfaceSharedEventProtocol>)ios_ev_ eventPort];
+        }
+        return MACH_PORT_NULL;
+    }
+
+    uint64_t trace_id() const {
+        if (ios_ev_ && [ios_ev_ respondsToSelector:@selector(globalTraceObjectID)]) {
+            return [(id<NMV2IOSurfaceSharedEventProtocol>)ios_ev_ globalTraceObjectID];
+        }
+        return 0ULL;
+    }
+
+    uint64_t signaled_value() const override {
+        uint64_t local = value_.load(std::memory_order_acquire);
+        if (ios_ev_ && [ios_ev_ respondsToSelector:@selector(signaledValue)]) {
+            const uint64_t ext = [(id<NMV2IOSurfaceSharedEventProtocol>)ios_ev_ signaledValue];
+            if (ext > local) {
+                const_cast<std::atomic<uint64_t> &>(value_).store(ext, std::memory_order_release);
+                return ext;
+            }
+        }
+        return local;
+    }
+
+    void set_signaled_value(uint64_t v) override {
+        uint64_t cur = value_.load(std::memory_order_acquire);
+        const uint64_t monotonic = (v > cur) ? v : cur;
+        NmMaliSharedEvent::set_signaled_value(monotonic);
+        if (ios_ev_ && [ios_ev_ respondsToSelector:@selector(setSignaledValue:)]) {
+            id<NMV2IOSurfaceSharedEventProtocol> ev = (id<NMV2IOSurfaceSharedEventProtocol>)ios_ev_;
+            if (monotonic > ev.signaledValue) {
+                ev.signaledValue = monotonic;
+            }
+        }
+    }
+
+    bool wait_until_signaled(uint64_t target_value, uint32_t timeout_ms) const override {
+        if (signaled_value() >= target_value) return true;
+        if (ios_ev_ && [ios_ev_ respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)]) {
+            const BOOL met = [(id<NMV2IOSurfaceSharedEventProtocol>)ios_ev_
+                waitUntilSignaledValue:target_value timeoutMS:static_cast<uint64_t>(timeout_ms)];
+            if (met) (void)signaled_value();
+            return met ? true : false;
+        }
+        return NmMaliSharedEvent::wait_until_signaled(target_value, timeout_ms);
+    }
+
+private:
+    __strong id ios_ev_ = nil;
+};
+
 @interface NMV2SharedEvent : NMV2Event
 @property(nonatomic, assign) uint64_t signaledValue;
+- (mach_port_t)eventPort;
+- (uint64_t)labelTraceID;
+- (MTLSharedEventHandle *)newSharedEventHandle;
+- (id)IOSurfaceSharedEvent;
+- (BOOL)supportsRollback;
 - (void)notifyListener:(MTLSharedEventListener *)listener
                atValue:(uint64_t)value
                  block:(MTLSharedEventNotificationBlock)block;
@@ -2083,6 +2225,25 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
 @end
 
 @implementation NMV2SharedEvent
+- (mach_port_t)eventPort {
+    auto *iev = dynamic_cast<NmIosurfaceSharedEvent *>(_impl.get());
+    return iev ? iev->event_port() : MACH_PORT_NULL;
+}
+- (uint64_t)labelTraceID {
+    auto *iev = dynamic_cast<NmIosurfaceSharedEvent *>(_impl.get());
+    return iev ? iev->trace_id() : 0ULL;
+}
+- (MTLSharedEventHandle *)newSharedEventHandle {
+    if (self.eventPort == MACH_PORT_NULL) return nil;
+    Class cls = NSClassFromString(@"MTLSharedEventHandle");
+    if (!cls || ![cls instancesRespondToSelector:@selector(initWithSharedEvent:)]) return nil;
+    return [[cls alloc] initWithSharedEvent:self];
+}
+- (id)IOSurfaceSharedEvent {
+    auto *iev = dynamic_cast<NmIosurfaceSharedEvent *>(_impl.get());
+    return iev ? iev->iosurface_event() : nil;
+}
+- (BOOL)supportsRollback { return NO; }
 - (uint64_t)signaledValue {
     return _impl ? _impl->signaled_value() : 0ULL;
 }
@@ -2093,12 +2254,32 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
                atValue:(uint64_t)value
                  block:(MTLSharedEventNotificationBlock)block {
     if (!block || !_impl) return;
-    auto *sev = dynamic_cast<NmMaliSharedEvent *>(_impl.get());
-    if (!sev) return;
     MTLSharedEventNotificationBlock copied = [block copy];
-    dispatch_queue_t dq = listener ? listener.dispatchQueue : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+    dispatch_queue_t dq = (listener && listener.dispatchQueue)
+        ? listener.dispatchQueue
+        : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     if (!dq) dq = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     NMV2SharedEvent *strongSelf = self;
+    auto *iev = dynamic_cast<NmIosurfaceSharedEvent *>(_impl.get());
+    id iosEv = iev ? iev->iosurface_event() : nil;
+    if (iosEv && [iosEv respondsToSelector:@selector(notifyListener:atValue:block:)]) {
+        id iosListener = nmv2IosurfaceListenerFor(listener, dq);
+        if (iosListener) {
+            [(id<NMV2IOSurfaceSharedEventProtocol>)iosEv
+                notifyListener:iosListener
+                       atValue:value
+                         block:^(id _ev, uint64_t signaled) {
+                (void)_ev;
+                (void)iosListener;
+                @autoreleasepool {
+                    copied((id<MTLSharedEvent>)strongSelf, signaled);
+                }
+            }];
+            return;
+        }
+    }
+    auto *sev = dynamic_cast<NmMaliSharedEvent *>(_impl.get());
+    if (!sev) return;
     sev->notify_at_value(value, [copied, dq, strongSelf](uint64_t v) {
         dispatch_async(dq, ^{
             copied((id<MTLSharedEvent>)strongSelf, v);
@@ -2227,6 +2408,13 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
 @end
 
 @implementation NMV2Buffer
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    if (!_impl) return MTLPurgeableStateNonVolatile;
+    const auto req = static_cast<NmPurgeableState>(static_cast<uint32_t>(state));
+    return static_cast<MTLPurgeableState>(static_cast<uint32_t>(_impl->set_purgeable_state(req)));
+}
+- (BOOL)isAliasable { return _impl ? (_impl->is_aliasable() ? YES : NO) : NO; }
+- (void)makeAliasable { if (_impl) _impl->make_aliasable(); }
 - (NSUInteger)length { return _impl ? static_cast<NSUInteger>(_impl->length()) : 0u; }
 - (NSUInteger)allocatedSize { return _impl ? static_cast<NSUInteger>(_impl->allocation().size_bytes) : 0u; }
 - (id)heap { return _heapObj; }
@@ -2280,6 +2468,13 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
 @end
 
 @implementation NMV2Texture
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    if (!_impl) return MTLPurgeableStateNonVolatile;
+    const auto req = static_cast<NmPurgeableState>(static_cast<uint32_t>(state));
+    return static_cast<MTLPurgeableState>(static_cast<uint32_t>(_impl->set_purgeable_state(req)));
+}
+- (BOOL)isAliasable { return _impl ? (_impl->is_aliasable() ? YES : NO) : NO; }
+- (void)makeAliasable { if (_impl) _impl->make_aliasable(); }
 - (void)dealloc {
     _impl.reset();
     if (_iosurface) {
@@ -2344,6 +2539,12 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
     return _impl ? (_impl->is_complete() ? YES : NO) : YES;
 }
 - (IOSurfaceRef)iosurface { return _iosurface; }
+- (MTLSharedTextureHandle *)newSharedTextureHandle {
+    if (!_iosurface || _iosurfacePlane != 0u || _parentTextureObj || _backingBufferObj) return nil;
+    Class cls = NSClassFromString(@"MTLSharedTextureHandle");
+    if (!cls || ![cls instancesRespondToSelector:@selector(initWithIOSurface:label:)]) return nil;
+    return [[cls alloc] initWithIOSurface:_iosurface label:self.label];
+}
 - (void)didModifyData {
     if (_impl) {
         (void)_impl->sync_iosurface_if_dirty();
@@ -2611,11 +2812,16 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
 @end
 
 @implementation NMV2Heap
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    if (!_impl) return MTLPurgeableStateNonVolatile;
+    const auto req = static_cast<NmPurgeableState>(static_cast<uint32_t>(state));
+    return static_cast<MTLPurgeableState>(static_cast<uint32_t>(_impl->set_purgeable_state(req)));
+}
 - (MTLHeapType)type { return _heapType; }
 - (NSUInteger)size { return _impl ? static_cast<NSUInteger>(_impl->size()) : 0u; }
 - (NSUInteger)usedSize { return _impl ? static_cast<NSUInteger>(_impl->used_size()) : 0u; }
-- (NSUInteger)currentAllocatedSize { return [self size]; }
-- (NSUInteger)allocatedSize { return [self size]; }
+- (NSUInteger)currentAllocatedSize { return _impl ? static_cast<NSUInteger>(_impl->current_allocated_size()) : 0u; }
+- (NSUInteger)allocatedSize { return [self currentAllocatedSize]; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
     return _impl ? static_cast<NSUInteger>(_impl->max_available_size(alignment)) : 0u;
 }
@@ -2630,6 +2836,7 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
     if (!b) return nil;
     NMV2Buffer *obj = [[NMV2Buffer alloc] init];
     obj.device = self.device;
+    obj->_heapOffset = static_cast<NSUInteger>(b->heap_sub_offset());
     obj->_impl = std::move(b);
     obj->_heapObj = self;
     return obj;
@@ -2654,6 +2861,7 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
     if (!t) return nil;
     NMV2Texture *obj = [[NMV2Texture alloc] init];
     obj.device = self.device;
+    obj->_heapOffset = static_cast<NSUInteger>(t->heap_sub_offset());
     obj->_impl = std::move(t);
     obj->_heapObj = self;
     obj->_usage = descriptor.usage;
@@ -2661,8 +2869,21 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
     return obj;
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset {
-    (void)offset;
-    return [self newTextureWithDescriptor:descriptor];
+    if (!_impl || !descriptor) return nil;
+    if (_heapType != MTLHeapTypePlacement) {
+        return [self newTextureWithDescriptor:descriptor];
+    }
+    std::string err;
+    auto t = _impl->new_texture_at_offset(mtlTexDescToNm(descriptor), static_cast<uint64_t>(offset), err);
+    if (!t) return nil;
+    NMV2Texture *obj = [[NMV2Texture alloc] init];
+    obj.device = self.device;
+    obj->_impl = std::move(t);
+    obj->_heapObj = self;
+    obj->_heapOffset = offset;
+    obj->_usage = descriptor.usage;
+    obj->_swizzleKey = nmv2SwizzleKeyFromDescriptor(descriptor);
+    return obj;
 }
 @end
 
@@ -5219,7 +5440,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
             pass.colors[i] = std::move(cd);
             if (i == 0u && !_posterTargetTex) {
                 NMV2Texture *nt = (NMV2Texture *)ca.texture;
-                if (nt->_iosurface && ((nt.width == 1440u && nt.height == 3200u) || (nt.width == 3200u && nt.height == 1440u) || (nt.width == 3200u && nt.height == 2136u)) &&
+                if (nt->_iosurface && nt.width == 3200u && nt.height == 2136u &&
                     getprogname() && strstr(getprogname(), "Poster") != nullptr) {
                     _posterTargetTex = nt;
                 }
@@ -5316,10 +5537,21 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
         _impl->encode_signal_event(((NMV2Event *)event)->_impl, value);
     }
 }
+- (void)encodeSignalEvent:(id)event value:(uint64_t)value agentMask:(uint64_t)agentMask {
+    (void)agentMask;
+    [self encodeSignalEvent:event value:value];
+}
+- (void)encodeSignalEventScheduled:(id)event value:(uint64_t)value {
+    [self encodeSignalEvent:event value:value];
+}
 - (void)encodeWaitForEvent:(id)event value:(uint64_t)value {
     if (_impl && [event isKindOfClass:[NMV2Event class]]) {
         _impl->encode_wait_for_event(((NMV2Event *)event)->_impl, value);
     }
+}
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value timeout:(uint32_t)timeout {
+    (void)timeout;
+    [self encodeWaitForEvent:event value:value];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
     if (!drawable) return;
@@ -6029,12 +6261,15 @@ static char sNmv2MemoryReleaseKey;
      * with the idle auto-reaper (10s for apps, 60s for WindowServer) + MEMORYPRESSURE. */
     if (isCompositor) {
         _dev->set_iosurface_idle_limits(256u, 512ULL << 20);
+        _dev->set_volatile_budget(128ULL << 20);
         _dev->set_scratch_cache_limit(1024ULL << 20);
     } else if (isHeavyApp) {
         _dev->set_iosurface_idle_limits(64u, 192ULL << 20);
+        _dev->set_volatile_budget(64ULL << 20);
         _dev->set_scratch_cache_limit(1024ULL << 20);
     } else {
         _dev->set_iosurface_idle_limits(32u, 64ULL << 20);
+        _dev->set_volatile_budget(48ULL << 20);
         _dev->set_scratch_cache_limit(256ULL << 20);
     }
 
@@ -6837,9 +7072,7 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     /* Phase 5 P5-4: Scope DPU RCH9 scanout fencing strictly to real display scanout surfaces
      * (3200x2136 or 2136x3200 on violin), matching Stage-9D PanVK and avoiding wasted scanout
      * fences on small offscreen render-target IOSurfaces. */
-    const bool is_display_size = (td.width == 1440u && td.height == 3200u) ||
-                                 (td.width == 3200u && td.height == 1440u) ||
-                                 (td.width == 3200u && td.height == 2136u) ||
+    const bool is_display_size = (td.width == 3200u && td.height == 2136u) ||
                                  (td.width == 2136u && td.height == 3200u);
     const bool is_scanout = isBackboarddProcess() && td.render_target && is_display_size;
     CFRetain(iosurface);
@@ -7014,16 +7247,69 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     return obj;
 }
 
-- (id)newSharedEvent {
+- (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)desc {
+    if (!desc || desc.width == 0u || desc.height == 0u || desc.textureType != MTLTextureType2D ||
+        desc.mipmapLevelCount > 1u || desc.sampleCount > 1u || desc.arrayLength > 1u || desc.depth > 1u) {
+        return nil;
+    }
+    const uint32_t csf_fmt = mtlPixelFormatToCsf(desc.pixelFormat);
+    if (csf_fmt == NM_MALI_CSF_FMT_NONE || nm_mali_csf_format_is_compressed(csf_fmt)) {
+        return nil;
+    }
+    const uint32_t bpp = nm_mali_csf_format_bpp(csf_fmt);
+    if (bpp == 0u) return nil;
+    const uint64_t rawRow = static_cast<uint64_t>(desc.width) * bpp;
+    const uint64_t bpr = (rawRow + 63ULL) & ~63ULL;
+    const uint64_t allocSz = bpr * static_cast<uint64_t>(desc.height);
+    if (bpr == 0ULL || allocSz == 0ULL || allocSz > UINT32_MAX) return nil;
+    return [@{
+        @"IOSurfaceWidth": @(desc.width),
+        @"IOSurfaceHeight": @(desc.height),
+        @"IOSurfaceBytesPerElement": @(bpp),
+        @"IOSurfaceBytesPerRow": @(bpr),
+        @"IOSurfaceAllocSize": @(allocSz),
+    } mutableCopy];
+}
+
+- (id)_newSharedEventWithIOSurfaceEvent:(id)iosEv label:(NSString *)label {
     if (!_dev) return nil;
     NMV2SharedEvent *obj = [[NMV2SharedEvent alloc] init];
     obj.device = self;
-    obj->_impl = _dev->new_shared_event();
+    if (label) obj.label = label;
+    obj->_impl = std::make_shared<NmIosurfaceSharedEvent>(iosEv);
     return obj;
 }
+
+- (id)newSharedEvent {
+    return [self _newSharedEventWithIOSurfaceEvent:nil label:nil];
+}
 - (id)newSharedEventWithOptions:(NSUInteger)options {
-    (void)options;
-    return [self newSharedEvent];
+    id iosEv = nil;
+    Class cls = NSClassFromString(@"IOSurfaceSharedEvent");
+    if (cls && [cls instancesRespondToSelector:@selector(initWithOptions:)]) {
+        iosEv = [(id<NMV2IOSurfaceSharedEventProtocol>)[cls alloc] initWithOptions:static_cast<uint64_t>(options)];
+    }
+    return [self _newSharedEventWithIOSurfaceEvent:iosEv label:nil];
+}
+- (id)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle {
+    if (!sharedEventHandle || ![sharedEventHandle respondsToSelector:@selector(eventPort)]) {
+        return nil;
+    }
+    const mach_port_t port = [sharedEventHandle eventPort];
+    if (!MACH_PORT_VALID(port)) return nil;
+    Class cls = NSClassFromString(@"IOSurfaceSharedEvent");
+    if (!cls || ![cls instancesRespondToSelector:@selector(initWithMachPort:)]) return nil;
+    id iosEv = [(id<NMV2IOSurfaceSharedEventProtocol>)[cls alloc] initWithMachPort:port];
+    if (!iosEv) return nil;
+    return [self _newSharedEventWithIOSurfaceEvent:iosEv label:sharedEventHandle.label];
+}
+- (id)newSharedEventWithMachPort:(mach_port_t)machPort {
+    if (!MACH_PORT_VALID(machPort)) return nil;
+    Class cls = NSClassFromString(@"IOSurfaceSharedEvent");
+    if (!cls || ![cls instancesRespondToSelector:@selector(initWithMachPort:)]) return nil;
+    id iosEv = [(id<NMV2IOSurfaceSharedEventProtocol>)[cls alloc] initWithMachPort:machPort];
+    if (!iosEv) return nil;
+    return [self _newSharedEventWithIOSurfaceEvent:iosEv label:nil];
 }
 
 - (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {

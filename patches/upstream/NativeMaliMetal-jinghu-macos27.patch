@@ -554,7 +554,7 @@ index aa21b2c..f9b0da2 100644
      kern_return_t call(uint32_t method, const void *in_buf, size_t in_len,
                         void *out_buf, size_t *out_len) const {
 diff --git a/runtime/include/nm_mali_runtime.hpp b/runtime/include/nm_mali_runtime.hpp
-index 59cfaf9..8502b44 100644
+index 59cfaf9..a97f150 100644
 --- a/runtime/include/nm_mali_runtime.hpp
 +++ b/runtime/include/nm_mali_runtime.hpp
 @@ -56,6 +56,10 @@ public:
@@ -609,7 +609,134 @@ index 59cfaf9..8502b44 100644
  
  private:
      struct Listener {
-@@ -1175,6 +1190,13 @@ public:
+@@ -373,12 +388,20 @@ private:
+     std::vector<Listener> listeners_;
+ };
+ 
++enum class NmPurgeableState : uint32_t {
++    KeepCurrent = 1u,
++    NonVolatile = 2u,
++    Volatile    = 3u,
++    Empty       = 4u,
++};
++
+ class NmMaliHeap : public std::enable_shared_from_this<NmMaliHeap> {
+ public:
+     NmMaliHeap(std::shared_ptr<NmMaliDevice> dev, NmGpuAllocation alloc, NmStorageMode storage_mode);
+     ~NmMaliHeap();
+ 
+-    uint64_t size() const { return alloc_.size_bytes; }
++    uint64_t size() const { return orig_alloc_bytes_; }
++    uint64_t current_allocated_size() const;
+     uint64_t used_size() const;
+     uint64_t max_available_size(uint64_t align) const;
+     NmStorageMode storage_mode() const { return storage_mode_; }
+@@ -386,15 +409,32 @@ public:
+     std::shared_ptr<NmMaliBuffer> new_buffer(uint64_t length, std::string &err);
+     std::shared_ptr<NmMaliBuffer> new_buffer_at_offset(uint64_t length, uint64_t offset, std::string &err);
+     std::shared_ptr<NmMaliTexture> new_texture(const NmTextureDescriptor &desc, std::string &err);
++    std::shared_ptr<NmMaliTexture> new_texture_at_offset(const NmTextureDescriptor &desc, uint64_t offset, std::string &err);
++
++    void release_range(uint64_t offset, uint64_t size);
++    void note_subresource_destroyed(bool release_subrange, uint64_t offset, uint64_t size);
++    NmPurgeableState set_purgeable_state(NmPurgeableState requested);
++    bool try_purge_backing();
+ 
+ private:
+-    bool suballocate(uint64_t bytes, uint64_t align, NmGpuAllocation &out);
++    struct FreeRange {
++        uint64_t offset = 0u;
++        uint64_t size = 0u;
++    };
++    bool suballocate(uint64_t bytes, uint64_t align, NmGpuAllocation &out,
++                     uint64_t &out_offset, uint64_t &out_size);
++    void insert_free_range_locked(uint64_t offset, uint64_t size);
+ 
+     std::shared_ptr<NmMaliDevice> dev_;
+     NmGpuAllocation alloc_{};
+     NmStorageMode storage_mode_ = NmStorageMode::Shared;
++    uint64_t orig_alloc_bytes_ = 0u;
++    bool orig_gpu_only_ = false;
+     mutable std::mutex mu_;
+-    uint64_t cursor_ = 0u;
++    std::vector<FreeRange> free_list_;
++    uint64_t used_bytes_ = 0u;
++    uint64_t live_subresources_ = 0u;
++    NmPurgeableState purge_state_ = NmPurgeableState::NonVolatile;
+ };
+ 
+ /* ---------------- Buffer & Texture ---------------- */
+@@ -425,6 +465,8 @@ public:
+     void did_modify_range(uint64_t offset, uint64_t size);
+     bool is_complete() const;
+     void wait_until_complete() const;
++    NmPurgeableState set_purgeable_state(NmPurgeableState requested);
++    bool try_purge_backing();
+ 
+     /* Metal 3 newTextureWithDescriptor:offset:bytesPerRow:
+      * Uses 100% zero-copy direct VA alias when (gpu_va + offset) and bytes_per_row are 64B-aligned,
+@@ -444,6 +486,25 @@ private:
+     std::shared_ptr<NmSmallBufSlab> slab_owner_;
+     uint32_t slab_offset_ = 0u;
+     uint8_t slab_class_ = 0u;
++public:
++    void set_heap_suballoc(uint64_t offset, uint64_t size, bool is_placement) noexcept {
++        heap_sub_offset_ = offset;
++        heap_sub_size_ = size;
++        heap_is_placement_ = is_placement;
++    }
++    uint64_t heap_sub_offset() const noexcept { return heap_sub_offset_; }
++    bool is_aliasable() const noexcept { return heap_aliasable_.load(std::memory_order_acquire); }
++    void make_aliasable();
++private:
++    uint64_t orig_alloc_bytes_ = 0u;
++    bool orig_gpu_only_ = false;
++    std::atomic<bool> has_views_{false};
++    mutable std::mutex purge_mu_;
++    NmPurgeableState purge_state_ = NmPurgeableState::NonVolatile;
++    uint64_t heap_sub_offset_ = 0u;
++    uint64_t heap_sub_size_ = 0u;
++    bool heap_is_placement_ = false;
++    std::atomic<bool> heap_aliasable_{false};
+ };
+ 
+ class NmMaliTexture : public std::enable_shared_from_this<NmMaliTexture> {
+@@ -514,6 +575,8 @@ public:
+     uint64_t bo_handle() const { return memoryless_ ? 0u : alloc_.handle; }
+     bool is_complete() const;
+     void wait_until_complete() const;
++    NmPurgeableState set_purgeable_state(NmPurgeableState requested);
++    bool try_purge_backing();
+ 
+     uint64_t gpu_va() const { return memoryless_ ? 0u : alloc_.gpu_va; }
+     uint64_t primary_byte_offset() const { return primary_offset_; }
+@@ -691,6 +754,25 @@ private:
+     std::shared_ptr<SurfaceUseHooks> surface_use_hooks_;
+     std::atomic<uint32_t> bindless_slot_{0u};
+     NmBindlessSlotGuard bindless_guard_{};
++public:
++    void set_heap_suballoc(uint64_t offset, uint64_t size, bool is_placement) noexcept {
++        heap_sub_offset_ = offset;
++        heap_sub_size_ = size;
++        heap_is_placement_ = is_placement;
++    }
++    uint64_t heap_sub_offset() const noexcept { return heap_sub_offset_; }
++    bool is_aliasable() const noexcept { return heap_aliasable_.load(std::memory_order_acquire); }
++    void make_aliasable();
++private:
++    uint64_t orig_alloc_bytes_ = 0u;
++    bool orig_gpu_only_ = false;
++    std::atomic<bool> has_views_{false};
++    mutable std::mutex purge_mu_;
++    NmPurgeableState purge_state_ = NmPurgeableState::NonVolatile;
++    uint64_t heap_sub_offset_ = 0u;
++    uint64_t heap_sub_size_ = 0u;
++    bool heap_is_placement_ = false;
++    std::atomic<bool> heap_aliasable_{false};
+ };
+ 
+ struct NmMaliSampler {
+@@ -1175,6 +1257,13 @@ public:
      void end_encoding();
  
  private:
@@ -623,7 +750,7 @@ index 59cfaf9..8502b44 100644
      NmMaliCommandBuffer &cb_;
      bool ended_ = false;
  };
-@@ -1218,6 +1240,8 @@ public:
+@@ -1218,6 +1307,8 @@ public:
      double gpu_start_time() const;
      double gpu_end_time() const;
  
@@ -632,7 +759,7 @@ index 59cfaf9..8502b44 100644
      /* Internal execution entry called by NmMaliCommandQueue worker thread */
      void execute_on_queue_thread(const std::shared_ptr<NmMaliQueueState> &active_q = nullptr);
  
-@@ -1396,13 +1420,20 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
+@@ -1396,13 +1487,20 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
      uint64_t ensure_geom_buf_bo_on_worker();
      uint64_t ensure_sample_pos_bo_on_worker();
      NmGpuAllocation *ensure_arena_bo_on_worker(uint64_t required_bytes);
@@ -654,7 +781,7 @@ index 59cfaf9..8502b44 100644
      /* Wave 3.0c P1-2: cached WB staging buffer for CSF/descriptor assembly before 1 sequential WC memcpy */
      std::vector<uint8_t> arena_shadow_buf;
  
-@@ -1454,9 +1485,40 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
+@@ -1454,9 +1552,40 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
      std::condition_variable cv;
      std::deque<QueueSlot> slots;
      uint64_t next_slot_id = 1u;
@@ -695,13 +822,22 @@ index 59cfaf9..8502b44 100644
  };
  
  class NmMaliCommandQueue : public std::enable_shared_from_this<NmMaliCommandQueue> {
-@@ -1532,7 +1594,15 @@ public:
+@@ -1532,7 +1661,24 @@ public:
      bool alloc_bo_with_oom_retry(uint64_t size, uint64_t align, bool executable, NmGpuAllocation &out);
      bool alloc_bo_uninit_with_oom_retry(uint64_t size, uint64_t align, NmGpuAllocation &out);
      bool alloc_bo_gpu_only_with_oom_retry(uint64_t size, uint64_t align, NmGpuAllocation &out);
 +    bool alloc_bo_tls_sparse_with_oom_retry(uint64_t per_core_bytes, uint32_t core_id_range,
 +                                            uint64_t align, NmGpuAllocation &out);
      bool purge_idle_iosurface_bo_cache();
++    void set_volatile_budget(uint64_t max_bytes) {
++        std::lock_guard<std::mutex> lk(volatile_mu_);
++        volatile_budget_bytes_ = max_bytes;
++    }
++    void register_volatile_buffer(const void *key, std::weak_ptr<NmMaliBuffer> weak, uint64_t bytes);
++    void register_volatile_texture(const void *key, std::weak_ptr<NmMaliTexture> weak, uint64_t bytes);
++    void register_volatile_heap(const void *key, std::weak_ptr<NmMaliHeap> weak, uint64_t bytes);
++    void unregister_volatile_resource(const void *key);
++    bool purge_volatile_resources(uint64_t target_bytes = 0u);
 +    void set_scratch_cache_limit(uint64_t max_bytes) {
 +        std::lock_guard<std::mutex> lk(scratch_bo_mu_);
 +        max_cached_scratch_bytes_ = max_bytes;
@@ -711,7 +847,7 @@ index 59cfaf9..8502b44 100644
      void set_iosurface_idle_limits(size_t max_entries, uint64_t max_bytes) {
          std::lock_guard<std::mutex> lk(iosurf_bo_mu_);
          iosurf_idle_max_entries_ = max_entries ? max_entries : 1u;
-@@ -1577,6 +1647,8 @@ public:
+@@ -1577,6 +1723,8 @@ public:
      std::shared_ptr<NmMaliComputePipeline> get_yflip_inplace_u8_pso(std::string &err);
      std::shared_ptr<NmMaliComputePipeline> get_rot_2d_u32_pso(std::string &err);
      std::shared_ptr<NmUploadedShaderBo> get_empty_depth_only_fs(std::string &err);
@@ -720,7 +856,7 @@ index 59cfaf9..8502b44 100644
      uint64_t rotated_gpu_blits() const { return rotated_gpu_blits_.load(std::memory_order_relaxed); }
      void note_rotated_gpu_blit() { rotated_gpu_blits_.fetch_add(1u, std::memory_order_relaxed); }
      bool get_or_compile_blend_shader(uint32_t color_format,
-@@ -1664,7 +1736,9 @@ public:
+@@ -1664,7 +1812,9 @@ public:
      uint64_t ensure_tiler_heap_desc_bo();
  
      /* Device-shared GPU-only TLS & WLS scratch BOs (shared across queues, zero CPU mmap, refcounted across in-flight CBs). */
@@ -731,7 +867,7 @@ index 59cfaf9..8502b44 100644
      std::shared_ptr<NmGpuScratchBo> acquire_wls_scratch_bo(uint64_t required_bytes);
  
      /* Resource-level synchronization for -[MTLResource waitUntilComplete] (QuartzCore wait_for_surface)
-@@ -1774,6 +1848,10 @@ private:
+@@ -1774,6 +1924,10 @@ private:
      std::shared_ptr<NmMaliComputePipeline> yflip_inplace_u8_;
      std::shared_ptr<NmMaliComputePipeline> rot_2d_u32_;
      std::shared_ptr<NmUploadedShaderBo> empty_depth_only_fs_;
@@ -742,7 +878,7 @@ index 59cfaf9..8502b44 100644
  
      std::atomic<uint64_t> next_fence_id_{1u};
      std::atomic<uint64_t> next_scanout_cmd_id_{0u};
-@@ -1825,6 +1903,9 @@ private:
+@@ -1825,6 +1979,9 @@ private:
      std::mutex scratch_bo_mu_;
      std::shared_ptr<NmGpuScratchBo> tls_scratch_bo_;
      std::shared_ptr<NmGpuScratchBo> wls_scratch_bo_;
@@ -752,6 +888,27 @@ index 59cfaf9..8502b44 100644
  
      mutable std::mutex bindless_mu_;
      NmGpuAllocation bindless_pool_bo_{};
+@@ -1877,6 +2034,20 @@ private:
+         iosurf_bo_idle_map_;
+     uint64_t iosurf_bo_idle_bytes_ = 0u;
+ 
++    /* Metal setPurgeableState(Volatile/Empty) bounded LRU cache for standalone GPU BOs */
++    struct VolatileEntry {
++        const void *key = nullptr;
++        uint64_t bytes = 0u;
++        std::weak_ptr<NmMaliBuffer> buf;
++        std::weak_ptr<NmMaliTexture> tex;
++        std::weak_ptr<NmMaliHeap> heap;
++    };
++    std::mutex volatile_mu_;
++    uint64_t volatile_budget_bytes_ = 64ULL * 1024ULL * 1024ULL;
++    uint64_t volatile_bytes_ = 0u;
++    std::list<VolatileEntry> volatile_lru_;
++    std::unordered_map<const void *, std::list<VolatileEntry>::iterator> volatile_map_;
++
+     /* Wave 2.5b (v3.1): Dedicated YCbCr shadow BO cache (active weak_ptr + 64-entry / 128 MiB idle LRU).
+      * Universal across ALL processes (Photos, Safari, Bilibili, AVFoundation, CoreImage, QuickLook).
+      * Keyed by (iosurface_id, apple_fmt, width, height, matrix, full_range); OOM-drained with iosurf_bo_cache_. */
 diff --git a/runtime/include/nm_mali_xring_backend.hpp b/runtime/include/nm_mali_xring_backend.hpp
 index 4f9009f..3ee153b 100644
 --- a/runtime/include/nm_mali_xring_backend.hpp
@@ -1155,7 +1312,7 @@ index 59539dd..23cf559 100644
      if (spec.bit_depth == NmYcbcrBitDepth::Bits8) {
          if (uint64_t(src.plane0_bpr) < uint64_t(eff_w) ||
 diff --git a/runtime/src/nm_mali_runtime.cpp b/runtime/src/nm_mali_runtime.cpp
-index 6858d52..5a38f8c 100644
+index 6858d52..67182bf 100644
 --- a/runtime/src/nm_mali_runtime.cpp
 +++ b/runtime/src/nm_mali_runtime.cpp
 @@ -105,6 +105,24 @@ inline void push_unique_alias(NmSmallHandleSet<uint64_t, 32u> &s, uint64_t a) {
@@ -1183,17 +1340,780 @@ index 6858d52..5a38f8c 100644
  [[maybe_unused]] void push_unique_alias(std::vector<uint64_t> &vec, uint64_t alias) {
      if (alias == 0u) return;
      if (std::find(vec.begin(), vec.end(), alias) == vec.end()) {
-@@ -425,6 +443,9 @@ std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture(const NmTextureDescriptor
+@@ -332,81 +350,289 @@ NmUploadedShaderBo::~NmUploadedShaderBo() {
+ /* ---------------- NmMaliHeap ---------------- */
+ 
+ NmMaliHeap::NmMaliHeap(std::shared_ptr<NmMaliDevice> dev, NmGpuAllocation alloc, NmStorageMode storage_mode)
+-    : dev_(std::move(dev)), alloc_(alloc), storage_mode_(storage_mode) {
++    : dev_(std::move(dev)),
++      alloc_(alloc),
++      storage_mode_(storage_mode),
++      orig_alloc_bytes_(alloc.size_bytes),
++      orig_gpu_only_(alloc.cpu_ptr == nullptr) {
++    if (alloc_.size_bytes > 0u) {
++        free_list_.push_back(FreeRange{0u, alloc_.size_bytes});
++    }
+     if (dev_ && alloc_.size_bytes > 0u) dev_->note_alloc_bytes(alloc_.size_bytes);
+ }
+ 
+ NmMaliHeap::~NmMaliHeap() {
++    if (dev_) {
++        dev_->unregister_volatile_resource(this);
++    }
+     if (dev_ && alloc_.handle != 0u) {
+         dev_->note_free_bytes(alloc_.size_bytes);
+         dev_->backend().free_bo(alloc_);
+     }
+ }
+ 
++uint64_t NmMaliHeap::current_allocated_size() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return (alloc_.handle != 0u) ? alloc_.size_bytes : 0u;
++}
++
+ uint64_t NmMaliHeap::used_size() const {
+     std::lock_guard<std::mutex> lk(mu_);
+-    return cursor_;
++    return used_bytes_;
+ }
+ 
+ uint64_t NmMaliHeap::max_available_size(uint64_t align) const {
+     std::lock_guard<std::mutex> lk(mu_);
+-    uint64_t a = (align == 0u) ? 64u : align;
+-    uint64_t off = align_up_u64(cursor_, a);
+-    return (off < alloc_.size_bytes) ? (alloc_.size_bytes - off) : 0u;
++    if (alloc_.handle == 0u) return 0u;
++    const uint64_t a = (align == 0u) ? 64u : align;
++    uint64_t best = 0u;
++    for (const auto &r : free_list_) {
++        const uint64_t end = r.offset + r.size;
++        const uint64_t aligned_off = align_up_u64(r.offset, a);
++        if (aligned_off >= r.offset && aligned_off < end) {
++            const uint64_t avail = end - aligned_off;
++            if (avail > best) best = avail;
++        }
++    }
++    return best;
++}
++
++void NmMaliHeap::insert_free_range_locked(uint64_t offset, uint64_t size) {
++    if (size == 0u || offset >= orig_alloc_bytes_) return;
++    const uint64_t end = (size > orig_alloc_bytes_ - offset) ? orig_alloc_bytes_ : (offset + size);
++    const uint64_t clamped_size = end - offset;
++    if (clamped_size == 0u) return;
++
++    auto it = free_list_.begin();
++    while (it != free_list_.end() && it->offset < offset) {
++        ++it;
++    }
++    it = free_list_.insert(it, FreeRange{offset, clamped_size});
++
++    if (it != free_list_.begin()) {
++        auto prev = it - 1;
++        const uint64_t prev_end = prev->offset + prev->size;
++        if (prev_end >= it->offset) {
++            const uint64_t merged_end = std::max(prev_end, it->offset + it->size);
++            prev->size = merged_end - prev->offset;
++            it = free_list_.erase(it) - 1;
++        }
++    }
++    while (it + 1 != free_list_.end()) {
++        auto next = it + 1;
++        const uint64_t cur_end = it->offset + it->size;
++        if (cur_end >= next->offset) {
++            const uint64_t merged_end = std::max(cur_end, next->offset + next->size);
++            it->size = merged_end - it->offset;
++            free_list_.erase(next);
++        } else {
++            break;
++        }
++    }
++    used_bytes_ = (used_bytes_ >= clamped_size) ? (used_bytes_ - clamped_size) : 0u;
++}
++
++void NmMaliHeap::release_range(uint64_t offset, uint64_t size) {
++    std::lock_guard<std::mutex> lk(mu_);
++    insert_free_range_locked(offset, size);
++}
++
++void NmMaliHeap::note_subresource_destroyed(bool release_subrange, uint64_t offset, uint64_t size) {
++    std::lock_guard<std::mutex> lk(mu_);
++    if (release_subrange && size > 0u) {
++        insert_free_range_locked(offset, size);
++    }
++    if (live_subresources_ > 0u) {
++        live_subresources_--;
++    }
+ }
+ 
+-bool NmMaliHeap::suballocate(uint64_t bytes, uint64_t align, NmGpuAllocation &out) {
++bool NmMaliHeap::suballocate(uint64_t bytes, uint64_t align, NmGpuAllocation &out,
++                             uint64_t &out_offset, uint64_t &out_size) {
+     std::lock_guard<std::mutex> lk(mu_);
+-    uint64_t a = (align < 64u) ? 64u : align;
+-    uint64_t off = align_up_u64(cursor_, a);
+-    if (bytes == 0u || off > alloc_.size_bytes || bytes > alloc_.size_bytes - off) {
++    if (alloc_.handle == 0u || bytes == 0u) return false;
++    const uint64_t a = (align < 64u) ? 64u : align;
++
++    size_t best_idx = free_list_.size();
++    uint64_t best_waste = UINT64_MAX;
++    uint64_t best_off = 0u;
++    for (size_t i = 0u; i < free_list_.size(); ++i) {
++        const auto &r = free_list_[i];
++        const uint64_t end = r.offset + r.size;
++        const uint64_t aligned_off = align_up_u64(r.offset, a);
++        if (aligned_off < r.offset || aligned_off > end || bytes > end - aligned_off) {
++            continue;
++        }
++        const uint64_t waste = r.size - bytes;
++        if (waste < best_waste) {
++            best_waste = waste;
++            best_idx = i;
++            best_off = aligned_off;
++            if (waste == 0u) break;
++        }
++    }
++    if (best_idx >= free_list_.size()) {
+         return false;
+     }
++
++    const FreeRange chosen = free_list_[best_idx];
++    const uint64_t chosen_end = chosen.offset + chosen.size;
++    const uint64_t alloc_end = best_off + bytes;
++    const uint64_t lead_sz = best_off - chosen.offset;
++    const uint64_t trail_sz = chosen_end - alloc_end;
++
++    if (lead_sz > 0u && trail_sz > 0u) {
++        free_list_[best_idx] = FreeRange{chosen.offset, lead_sz};
++        free_list_.insert(free_list_.begin() + static_cast<ptrdiff_t>(best_idx + 1u),
++                          FreeRange{alloc_end, trail_sz});
++    } else if (lead_sz > 0u) {
++        free_list_[best_idx] = FreeRange{chosen.offset, lead_sz};
++    } else if (trail_sz > 0u) {
++        free_list_[best_idx] = FreeRange{alloc_end, trail_sz};
++    } else {
++        free_list_.erase(free_list_.begin() + static_cast<ptrdiff_t>(best_idx));
++    }
++
++    used_bytes_ += bytes;
++    live_subresources_++;
++    out_offset = best_off;
++    out_size = bytes;
+     out = NmGpuAllocation{
+         alloc_.handle,
+-        alloc_.gpu_va + off,
+-        alloc_.cpu_ptr ? (alloc_.cpu_ptr + off) : nullptr,
++        alloc_.gpu_va + best_off,
++        alloc_.cpu_ptr ? (alloc_.cpu_ptr + best_off) : nullptr,
+         bytes,
+         false,
+         true, /* external: owned by NmMaliHeap */
+         alloc_.host_imported
+     };
+-    cursor_ = off + bytes;
++    return true;
++}
++
++NmPurgeableState NmMaliHeap::set_purgeable_state(NmPurgeableState requested) {
++    if (requested == NmPurgeableState::KeepCurrent) {
++        std::lock_guard<std::mutex> lk(mu_);
++        return purge_state_;
++    }
++    if (!dev_ || orig_alloc_bytes_ < 4096u) {
++        return NmPurgeableState::NonVolatile;
++    }
++    if (requested == NmPurgeableState::Empty) {
++        dev_->unregister_volatile_resource(this);
++        std::lock_guard<std::mutex> lk(mu_);
++        const NmPurgeableState prev = purge_state_;
++        if (live_subresources_ > 0u) {
++            return prev;
++        }
++        if (alloc_.handle != 0u) {
++            dev_->note_free_bytes(alloc_.size_bytes);
++            dev_->backend().free_bo(alloc_);
++            alloc_ = {};
++        }
++        free_list_.clear();
++        used_bytes_ = 0u;
++        purge_state_ = NmPurgeableState::Empty;
++        return prev;
++    }
++    if (requested == NmPurgeableState::Volatile) {
++        NmPurgeableState prev = NmPurgeableState::NonVolatile;
++        uint64_t bytes = 0u;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            prev = purge_state_;
++            if (prev == NmPurgeableState::Empty || prev == NmPurgeableState::Volatile) {
++                return prev;
++            }
++            purge_state_ = NmPurgeableState::Volatile;
++            bytes = orig_alloc_bytes_;
++        }
++        dev_->register_volatile_heap(this, weak_from_this(), bytes);
++        return prev;
++    }
++    /* NonVolatile */
++    dev_->unregister_volatile_resource(this);
++    std::lock_guard<std::mutex> lk(mu_);
++    const NmPurgeableState prev = purge_state_;
++    if (prev == NmPurgeableState::NonVolatile) {
++        return prev;
++    }
++    if (prev == NmPurgeableState::Volatile) {
++        purge_state_ = NmPurgeableState::NonVolatile;
++        return prev;
++    }
++    /* Empty -> NonVolatile: reallocate fresh backing BO */
++    NmGpuAllocation fresh{};
++    bool ok = false;
++    if (orig_gpu_only_) {
++        ok = dev_->alloc_bo_gpu_only_with_oom_retry(orig_alloc_bytes_, 4096u, fresh);
++        if (!ok) ok = dev_->alloc_bo_with_oom_retry(orig_alloc_bytes_, 4096u, false, fresh);
++    } else {
++        ok = dev_->alloc_bo_with_oom_retry(orig_alloc_bytes_, 4096u, false, fresh);
++    }
++    if (ok) {
++        alloc_ = fresh;
++        dev_->note_alloc_bytes(alloc_.size_bytes);
++        free_list_.clear();
++        free_list_.push_back(FreeRange{0u, alloc_.size_bytes});
++        used_bytes_ = 0u;
++        purge_state_ = NmPurgeableState::NonVolatile;
++    }
++    return NmPurgeableState::Empty;
++}
++
++bool NmMaliHeap::try_purge_backing() {
++    std::lock_guard<std::mutex> lk(mu_);
++    if (purge_state_ != NmPurgeableState::Volatile || alloc_.handle == 0u || live_subresources_ > 0u) {
++        return false;
++    }
++    dev_->note_free_bytes(alloc_.size_bytes);
++    dev_->backend().free_bo(alloc_);
++    alloc_ = {};
++    free_list_.clear();
++    used_bytes_ = 0u;
++    purge_state_ = NmPurgeableState::Empty;
+     return true;
+ }
+ 
+ std::shared_ptr<NmMaliBuffer> NmMaliHeap::new_buffer(uint64_t length, std::string &err) {
+     if (length == 0u) { err = "heap.newBuffer: zero length"; return nullptr; }
+-    uint64_t aligned = align_up_u64(length, 64u);
++    const uint64_t aligned = align_up_u64(length, 64u);
+     NmGpuAllocation sub{};
+-    if (!suballocate(aligned, 256u, sub)) {
++    uint64_t sub_off = 0u, sub_sz = 0u;
++    if (!suballocate(aligned, 256u, sub, sub_off, sub_sz)) {
+         err = "heap.newBuffer: heap OOM";
+         return nullptr;
+     }
+     dev_->note_heap_suballoc();
+-    return std::make_shared<NmMaliBuffer>(dev_, sub, length, 0u, shared_from_this());
++    auto buf = std::make_shared<NmMaliBuffer>(dev_, sub, length, 0u, shared_from_this());
++    buf->set_heap_suballoc(sub_off, sub_sz, false);
++    return buf;
+ }
+ 
+ std::shared_ptr<NmMaliBuffer> NmMaliHeap::new_buffer_at_offset(uint64_t length, uint64_t offset, std::string &err) {
+-    if (length == 0u || offset > alloc_.size_bytes || length > alloc_.size_bytes - offset) {
+-        err = "heap.newBufferAtOffset: invalid range";
+-        return nullptr;
+-    }
+-    NmGpuAllocation sub{
+-        alloc_.handle,
+-        alloc_.gpu_va + offset,
+-        alloc_.cpu_ptr ? (alloc_.cpu_ptr + offset) : nullptr,
+-        length,
+-        false,
+-        true,
+-        alloc_.host_imported
+-    };
++    NmGpuAllocation sub{};
+     {
+         std::lock_guard<std::mutex> lk(mu_);
+-        if (offset + length > cursor_) cursor_ = offset + length;
++        if (alloc_.handle == 0u || length == 0u || offset > alloc_.size_bytes || length > alloc_.size_bytes - offset) {
++            err = "heap.newBufferAtOffset: invalid range";
++            return nullptr;
++        }
++        sub = NmGpuAllocation{
++            alloc_.handle,
++            alloc_.gpu_va + offset,
++            alloc_.cpu_ptr ? (alloc_.cpu_ptr + offset) : nullptr,
++            length,
++            false,
++            true,
++            alloc_.host_imported
++        };
++        if (offset + length > used_bytes_) used_bytes_ = offset + length;
++        live_subresources_++;
+     }
+     dev_->note_heap_suballoc();
+-    return std::make_shared<NmMaliBuffer>(dev_, sub, length, 0u, shared_from_this());
++    auto buf = std::make_shared<NmMaliBuffer>(dev_, sub, length, 0u, shared_from_this());
++    buf->set_heap_suballoc(offset, 0u, true);
++    return buf;
+ }
+ 
+ std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture(const NmTextureDescriptor &in_desc, std::string &err) {
+@@ -425,36 +651,17 @@ std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture(const NmTextureDescriptor
      if (desc.storage_mode == NmStorageMode::Memoryless) {
          return dev_->new_texture(desc, err);
      }
+-
+-    if (should_use_afbc(desc)) {
+-        NmMaliCsfImageLayoutEx ex{};
+-        if (nm_mali_csf_query_image_layout_ex(desc.format, desc.tex_dim, desc.width, desc.height, 1u,
+-                                              1u, 1u, 1u, NM_MALI_CSF_TILING_AFBC_16X16, &ex) == NM_MALI_CSF_OK) {
+-            uint64_t bytes = align_up_u64(ex.total_bytes, 4096u);
+-            NmGpuAllocation sub{};
+-            if (!suballocate(bytes, 4096u, sub)) {
+-                err = "heap.newTexture: heap OOM (AFBC)";
+-                return nullptr;
+-            }
+-            dev_->note_heap_suballoc();
+-            dev_->note_afbc_texture();
+-            auto tex = std::make_shared<NmMaliTexture>(
+-                dev_, desc, sub, false,
+-                0u, ex.mips[0].row_stride_bytes, 0u, 0u,
+-                nullptr, 0u, 0u, false,
+-                NM_MALI_CSF_TILING_AFBC_16X16, false, shared_from_this());
+-            tex->set_layout_ex(ex);
+-            return tex;
+-        }
+-    }
 +    /* Boot 124: Never allocate AFBC inside MTLHeap — heap_texture_size() computes linear size
 +     * and recycled/aliased heap memory has stale AFBC headers that corrupt 16x16 tiles! */
 +    desc.allow_afbc = false;
  
-     if (should_use_afbc(desc)) {
-         NmMaliCsfImageLayoutEx ex{};
-@@ -3115,8 +3136,141 @@ bool resolve_tex_plane(const NmMaliTexture &tex, NmBlitAspect aspect,
+     if (is_dual_plane_ds(desc.format)) {
+         NmMaliCsfImageLayoutEx zl{}, sl{};
+         if (nm_mali_csf_query_image_layout_ex(NM_MALI_CSF_FMT_DEPTH32_FLOAT, desc.tex_dim,
+-                                              desc.width, desc.height, 1u, 1u, desc.array_length,
++                                              desc.width, desc.height, 1u, desc.mipmap_levels, desc.array_length,
+                                               desc.sample_count, NM_MALI_CSF_TILING_LINEAR, &zl) != NM_MALI_CSF_OK ||
+             nm_mali_csf_query_image_layout_ex(NM_MALI_CSF_FMT_STENCIL8, desc.tex_dim,
+-                                              desc.width, desc.height, 1u, 1u, desc.array_length,
++                                              desc.width, desc.height, 1u, desc.mipmap_levels, desc.array_length,
+                                               desc.sample_count, NM_MALI_CSF_TILING_LINEAR, &sl) != NM_MALI_CSF_OK) {
+             err = "heap.newTexture: unsupported dual-plane D/S layout";
+             return nullptr;
+@@ -462,7 +669,8 @@ std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture(const NmTextureDescriptor
+         const uint64_t z_bytes = align_up_u64(zl.total_bytes, 4096u);
+         const uint64_t s_bytes = align_up_u64(sl.total_bytes, 4096u);
+         NmGpuAllocation sub{};
+-        if (!suballocate(z_bytes + s_bytes, 4096u, sub)) {
++        uint64_t sub_off = 0u, sub_sz = 0u;
++        if (!suballocate(z_bytes + s_bytes, 4096u, sub, sub_off, sub_sz)) {
+             err = "heap.newTexture: heap OOM (D32F_S8)";
+             return nullptr;
+         }
+@@ -473,6 +681,7 @@ std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture(const NmTextureDescriptor
+             nullptr, 0u, 0u, false,
+             NM_MALI_CSF_TILING_LINEAR, false, shared_from_this());
+         tex->set_layout_ex(zl);
++        tex->set_heap_suballoc(sub_off, sub_sz, false);
+         return tex;
+     }
+ 
+@@ -486,7 +695,8 @@ std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture(const NmTextureDescriptor
+     }
+     const uint64_t bytes = align_up_u64(ex.total_bytes, 4096u);
+     NmGpuAllocation sub{};
+-    if (!suballocate(bytes, 4096u, sub)) {
++    uint64_t sub_off = 0u, sub_sz = 0u;
++    if (!suballocate(bytes, 4096u, sub, sub_off, sub_sz)) {
+         err = "heap.newTexture: heap OOM (linear)";
+         return nullptr;
+     }
+@@ -497,6 +707,100 @@ std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture(const NmTextureDescriptor
+         nullptr, 0u, 0u, false,
+         NM_MALI_CSF_TILING_LINEAR, false, shared_from_this());
+     tex->set_layout_ex(ex);
++    tex->set_heap_suballoc(sub_off, sub_sz, false);
++    return tex;
++}
++
++std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture_at_offset(const NmTextureDescriptor &in_desc,
++                                                                 uint64_t offset,
++                                                                 std::string &err) {
++    NmTextureDescriptor desc = normalize_tex_desc(in_desc);
++    if (desc.rotation != 0u) {
++        err = "heap.newTextureAtOffset: non-IOSurface texture cannot use non-zero rotation";
++        return nullptr;
++    }
++    if (desc.storage_mode == NmStorageMode::Shared && storage_mode_ == NmStorageMode::Private) {
++        desc.storage_mode = NmStorageMode::Private;
++    }
++    if (desc.width == 0u || desc.height == 0u || desc.width > 16384u || desc.height > 16384u) {
++        err = "heap.newTextureAtOffset: invalid dimensions";
++        return nullptr;
++    }
++    if (desc.storage_mode == NmStorageMode::Memoryless) {
++        return dev_->new_texture(desc, err);
++    }
++    desc.allow_afbc = false;
++
++    auto place_range = [&](uint64_t bytes, NmGpuAllocation &out) -> bool {
++        std::lock_guard<std::mutex> lk(mu_);
++        if (alloc_.handle == 0u || bytes == 0u || offset > alloc_.size_bytes || bytes > alloc_.size_bytes - offset) {
++            return false;
++        }
++        out = NmGpuAllocation{
++            alloc_.handle,
++            alloc_.gpu_va + offset,
++            alloc_.cpu_ptr ? (alloc_.cpu_ptr + offset) : nullptr,
++            bytes,
++            false,
++            true,
++            alloc_.host_imported
++        };
++        if (offset + bytes > used_bytes_) used_bytes_ = offset + bytes;
++        live_subresources_++;
++        return true;
++    };
++
++    if (is_dual_plane_ds(desc.format)) {
++        NmMaliCsfImageLayoutEx zl{}, sl{};
++        if (nm_mali_csf_query_image_layout_ex(NM_MALI_CSF_FMT_DEPTH32_FLOAT, desc.tex_dim,
++                                              desc.width, desc.height, 1u, desc.mipmap_levels, desc.array_length,
++                                              desc.sample_count, NM_MALI_CSF_TILING_LINEAR, &zl) != NM_MALI_CSF_OK ||
++            nm_mali_csf_query_image_layout_ex(NM_MALI_CSF_FMT_STENCIL8, desc.tex_dim,
++                                              desc.width, desc.height, 1u, desc.mipmap_levels, desc.array_length,
++                                              desc.sample_count, NM_MALI_CSF_TILING_LINEAR, &sl) != NM_MALI_CSF_OK) {
++            err = "heap.newTextureAtOffset: unsupported dual-plane D/S layout";
++            return nullptr;
++        }
++        const uint64_t z_bytes = align_up_u64(zl.total_bytes, 4096u);
++        const uint64_t s_bytes = align_up_u64(sl.total_bytes, 4096u);
++        NmGpuAllocation sub{};
++        if (!place_range(z_bytes + s_bytes, sub)) {
++            err = "heap.newTextureAtOffset: invalid range (D32F_S8)";
++            return nullptr;
++        }
++        dev_->note_heap_suballoc();
++        auto tex = std::make_shared<NmMaliTexture>(
++            dev_, desc, sub, false,
++            0u, zl.mips[0].row_stride_bytes, z_bytes, sl.mips[0].row_stride_bytes,
++            nullptr, 0u, 0u, false,
++            NM_MALI_CSF_TILING_LINEAR, false, shared_from_this());
++        tex->set_layout_ex(zl);
++        tex->set_heap_suballoc(offset, 0u, true);
++        return tex;
++    }
++
++    NmMaliCsfImageLayoutEx ex{};
++    if (nm_mali_csf_query_image_layout_ex(desc.format, desc.tex_dim,
++                                          desc.width, desc.height, desc.depth,
++                                          desc.mipmap_levels, desc.array_length,
++                                          desc.sample_count, NM_MALI_CSF_TILING_LINEAR, &ex) != NM_MALI_CSF_OK) {
++        err = "heap.newTextureAtOffset: unsupported format/layout";
++        return nullptr;
++    }
++    const uint64_t bytes = align_up_u64(ex.total_bytes, 4096u);
++    NmGpuAllocation sub{};
++    if (!place_range(bytes, sub)) {
++        err = "heap.newTextureAtOffset: invalid range (linear)";
++        return nullptr;
++    }
++    dev_->note_heap_suballoc();
++    auto tex = std::make_shared<NmMaliTexture>(
++        dev_, desc, sub, false,
++        0u, ex.mips[0].row_stride_bytes, 0u, 0u,
++        nullptr, 0u, 0u, false,
++        NM_MALI_CSF_TILING_LINEAR, false, shared_from_this());
++    tex->set_layout_ex(ex);
++    tex->set_heap_suballoc(offset, 0u, true);
+     return tex;
+ }
+ 
+@@ -519,14 +823,27 @@ NmMaliBuffer::NmMaliBuffer(std::shared_ptr<NmMaliDevice> dev,
+       deallocator_(std::move(deallocator)),
+       slab_owner_(std::move(slab_owner)),
+       slab_offset_(slab_offset),
+-      slab_class_(slab_class) {
++      slab_class_(slab_class),
++      orig_alloc_bytes_(alloc.size_bytes),
++      orig_gpu_only_(alloc.cpu_ptr == nullptr) {
+     if (dev_ && alloc_.handle != 0u && !alloc_.external) {
+         dev_->note_alloc_bytes(alloc_.size_bytes);
+     }
+ }
+ 
+ NmMaliBuffer::~NmMaliBuffer() {
+-    if (slab_owner_) {
++    if (dev_) {
++        dev_->unregister_volatile_resource(this);
++    }
++    if (heap_owner_) {
++        if (heap_is_placement_) {
++            heap_owner_->note_subresource_destroyed(false, 0u, 0u);
++        } else if (heap_sub_size_ > 0u) {
++            const bool already = heap_aliasable_.exchange(true, std::memory_order_acq_rel);
++            heap_owner_->note_subresource_destroyed(!already, heap_sub_offset_, heap_sub_size_);
++        }
++        heap_owner_.reset();
++    } else if (slab_owner_) {
+         if (dev_) {
+             dev_->release_small_buf_slab_slot(slab_owner_, slab_offset_, slab_class_);
+         }
+@@ -538,6 +855,14 @@ NmMaliBuffer::~NmMaliBuffer() {
+     if (deallocator_) deallocator_();
+ }
+ 
++void NmMaliBuffer::make_aliasable() {
++    if (!heap_owner_ || heap_is_placement_ || heap_sub_size_ == 0u) return;
++    bool expected = false;
++    if (heap_aliasable_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
++        heap_owner_->release_range(heap_sub_offset_, heap_sub_size_);
++    }
++}
++
+ const NmGpuAllocation &NmMaliBuffer::sync_allocation() const noexcept {
+     return slab_owner_ ? slab_owner_->bo : alloc_;
+ }
+@@ -564,10 +889,90 @@ void NmMaliBuffer::did_modify_range(uint64_t offset, uint64_t size) {
+     (void)sync_cpu_to_gpu(offset, clamped);
+ }
+ 
++NmPurgeableState NmMaliBuffer::set_purgeable_state(NmPurgeableState requested) {
++    if (requested == NmPurgeableState::KeepCurrent) {
++        std::lock_guard<std::mutex> lk(purge_mu_);
++        return purge_state_;
++    }
++    const bool eligible = (dev_ != nullptr) && !alloc_.external && !alloc_.host_imported &&
++                          !heap_owner_ && !slab_owner_ && !deallocator_ &&
++                          !has_views_.load(std::memory_order_acquire) &&
++                          (orig_alloc_bytes_ >= 4096u);
++    if (!eligible) {
++        return NmPurgeableState::NonVolatile;
++    }
++    if (requested == NmPurgeableState::Empty) {
++        dev_->unregister_volatile_resource(this);
++        std::lock_guard<std::mutex> lk(purge_mu_);
++        const NmPurgeableState prev = purge_state_;
++        if (alloc_.handle != 0u) {
++            wait_until_complete();
++            dev_->note_free_bytes(alloc_.size_bytes);
++            dev_->backend().free_bo(alloc_);
++            alloc_ = {};
++        }
++        purge_state_ = NmPurgeableState::Empty;
++        return prev;
++    }
++    if (requested == NmPurgeableState::Volatile) {
++        NmPurgeableState prev = NmPurgeableState::NonVolatile;
++        uint64_t bytes = 0u;
++        {
++            std::lock_guard<std::mutex> lk(purge_mu_);
++            prev = purge_state_;
++            if (prev == NmPurgeableState::Empty || prev == NmPurgeableState::Volatile) {
++                return prev;
++            }
++            purge_state_ = NmPurgeableState::Volatile;
++            bytes = orig_alloc_bytes_;
++        }
++        dev_->register_volatile_buffer(this, weak_from_this(), bytes);
++        return prev;
++    }
++    /* NonVolatile */
++    dev_->unregister_volatile_resource(this);
++    std::lock_guard<std::mutex> lk(purge_mu_);
++    const NmPurgeableState prev = purge_state_;
++    if (prev == NmPurgeableState::NonVolatile) {
++        return prev;
++    }
++    if (prev == NmPurgeableState::Volatile) {
++        purge_state_ = NmPurgeableState::NonVolatile;
++        return prev;
++    }
++    /* Reallocate backing BO for Empty -> NonVolatile per Apple Metal spec */
++    NmGpuAllocation fresh{};
++    const bool ok = orig_gpu_only_
++        ? dev_->alloc_bo_gpu_only_with_oom_retry(orig_alloc_bytes_, 4096u, fresh)
++        : dev_->alloc_bo_with_oom_retry(orig_alloc_bytes_, 4096u, false, fresh);
++    if (ok) {
++        alloc_ = fresh;
++        dev_->note_alloc_bytes(alloc_.size_bytes);
++        purge_state_ = NmPurgeableState::NonVolatile;
++    }
++    return NmPurgeableState::Empty;
++}
++
++bool NmMaliBuffer::try_purge_backing() {
++    std::lock_guard<std::mutex> lk(purge_mu_);
++    if (purge_state_ != NmPurgeableState::Volatile || alloc_.handle == 0u ||
++        has_views_.load(std::memory_order_acquire)) {
++        return false;
++    }
++    wait_until_complete();
++    dev_->note_free_bytes(alloc_.size_bytes);
++    dev_->backend().free_bo(alloc_);
++    alloc_ = {};
++    purge_state_ = NmPurgeableState::Empty;
++    return true;
++}
++
+ std::shared_ptr<NmMaliTexture> NmMaliBuffer::new_texture_view(const NmTextureDescriptor &desc,
+                                                               uint64_t byte_offset,
+                                                               uint32_t bytes_per_row,
+                                                               std::string &err) {
++    (void)set_purgeable_state(NmPurgeableState::NonVolatile);
++    has_views_.store(true, std::memory_order_release);
+     if (desc.width == 0u || desc.height == 0u) {
+         err = "newTextureWithDescriptor: zero texture dimensions";
+         return nullptr;
+@@ -670,7 +1075,9 @@ NmMaliTexture::NmMaliTexture(std::shared_ptr<NmMaliDevice> dev,
+       memoryless_(memoryless),
+       heap_owner_(std::move(heap_owner)),
+       parent_tex_(std::move(parent_tex)),
+-      has_swizzle_(desc.has_swizzle) {
++      has_swizzle_(desc.has_swizzle),
++      orig_alloc_bytes_(owned_alloc.size_bytes),
++      orig_gpu_only_(owned_alloc.cpu_ptr == nullptr) {
+     for (int i = 0; i < 4; ++i) swizzle_[i] = desc.swizzle[i];
+     if (owns_alloc_ && dev_ && alloc_.handle != 0u && !alloc_.external && !memoryless_) {
+         dev_->note_alloc_bytes(alloc_.size_bytes);
+@@ -743,8 +1150,20 @@ NmMaliTexture::NmYcbcrShadowBo::~NmYcbcrShadowBo() {
+ }
+ 
+ NmMaliTexture::~NmMaliTexture() {
++    if (dev_) {
++        dev_->unregister_volatile_resource(this);
++    }
+     bindless_slot_.store(0u, std::memory_order_release);
+     bindless_guard_.release();
++    if (heap_owner_) {
++        if (heap_is_placement_) {
++            heap_owner_->note_subresource_destroyed(false, 0u, 0u);
++        } else if (heap_sub_size_ > 0u) {
++            const bool already = heap_aliasable_.exchange(true, std::memory_order_acq_rel);
++            heap_owner_->note_subresource_destroyed(!already, heap_sub_offset_, heap_sub_size_);
++        }
++        heap_owner_.reset();
++    }
+     if (owns_alloc_ && dev_ && alloc_.handle != 0u && !alloc_.external && !memoryless_) {
+         if (is_iosurface_ && !iosurf_bo_holder_ && !rot_phys_state_) {
+             if (iosurface_id_ != 0u) dev_->invalidate_iosurface_seed(iosurface_id_);
+@@ -755,6 +1174,14 @@ NmMaliTexture::~NmMaliTexture() {
+     }
+ }
+ 
++void NmMaliTexture::make_aliasable() {
++    if (!heap_owner_ || heap_is_placement_ || heap_sub_size_ == 0u) return;
++    bool expected = false;
++    if (heap_aliasable_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
++        heap_owner_->release_range(heap_sub_offset_, heap_sub_size_);
++    }
++}
++
+ NmMaliSampler::~NmMaliSampler() {
+     bindless_slot_.store(0u, std::memory_order_release);
+     bindless_guard_.release();
+@@ -888,6 +1315,89 @@ std::shared_ptr<NmMaliTexture> NmMaliTexture::new_texture_view(uint32_t pixel_fo
+     return new_texture_view(pixel_format, tex_dim(), 0u, mipmap_level_count(), 0u, array_length(), err);
+ }
+ 
++NmPurgeableState NmMaliTexture::set_purgeable_state(NmPurgeableState requested) {
++    if (requested == NmPurgeableState::KeepCurrent) {
++        std::lock_guard<std::mutex> lk(purge_mu_);
++        return purge_state_;
++    }
++    const bool eligible = (dev_ != nullptr) && owns_alloc_ && !alloc_.external &&
++                          !alloc_.host_imported && !memoryless_ && !is_iosurface_ &&
++                          !heap_owner_ && !backing_buf_ && !parent_tex_ &&
++                          !iosurf_bo_holder_ && !rot_phys_state_ && !ycbcr_source_ &&
++                          !has_views_.load(std::memory_order_acquire) &&
++                          (orig_alloc_bytes_ >= 4096u);
++    if (!eligible) {
++        return NmPurgeableState::NonVolatile;
++    }
++    if (requested == NmPurgeableState::Empty) {
++        dev_->unregister_volatile_resource(this);
++        std::lock_guard<std::mutex> lk(purge_mu_);
++        const NmPurgeableState prev = purge_state_;
++        if (alloc_.handle != 0u) {
++            bindless_slot_.store(0u, std::memory_order_release);
++            bindless_guard_.release();
++            wait_until_complete();
++            dev_->note_free_bytes(alloc_.size_bytes);
++            dev_->backend().free_bo(alloc_);
++            alloc_ = {};
++        }
++        purge_state_ = NmPurgeableState::Empty;
++        return prev;
++    }
++    if (requested == NmPurgeableState::Volatile) {
++        NmPurgeableState prev = NmPurgeableState::NonVolatile;
++        uint64_t bytes = 0u;
++        {
++            std::lock_guard<std::mutex> lk(purge_mu_);
++            prev = purge_state_;
++            if (prev == NmPurgeableState::Empty || prev == NmPurgeableState::Volatile) {
++                return prev;
++            }
++            purge_state_ = NmPurgeableState::Volatile;
++            bytes = orig_alloc_bytes_;
++        }
++        dev_->register_volatile_texture(this, weak_from_this(), bytes);
++        return prev;
++    }
++    /* NonVolatile */
++    dev_->unregister_volatile_resource(this);
++    std::lock_guard<std::mutex> lk(purge_mu_);
++    const NmPurgeableState prev = purge_state_;
++    if (prev == NmPurgeableState::NonVolatile) {
++        return prev;
++    }
++    if (prev == NmPurgeableState::Volatile) {
++        purge_state_ = NmPurgeableState::NonVolatile;
++        return prev;
++    }
++    NmGpuAllocation fresh{};
++    const bool ok = orig_gpu_only_
++        ? dev_->alloc_bo_gpu_only_with_oom_retry(orig_alloc_bytes_, 4096u, fresh)
++        : dev_->alloc_bo_with_oom_retry(orig_alloc_bytes_, 4096u, false, fresh);
++    if (ok) {
++        alloc_ = fresh;
++        dev_->note_alloc_bytes(alloc_.size_bytes);
++        purge_state_ = NmPurgeableState::NonVolatile;
++    }
++    return NmPurgeableState::Empty;
++}
++
++bool NmMaliTexture::try_purge_backing() {
++    std::lock_guard<std::mutex> lk(purge_mu_);
++    if (purge_state_ != NmPurgeableState::Volatile || alloc_.handle == 0u ||
++        has_views_.load(std::memory_order_acquire)) {
++        return false;
++    }
++    bindless_slot_.store(0u, std::memory_order_release);
++    bindless_guard_.release();
++    wait_until_complete();
++    dev_->note_free_bytes(alloc_.size_bytes);
++    dev_->backend().free_bo(alloc_);
++    alloc_ = {};
++    purge_state_ = NmPurgeableState::Empty;
++    return true;
++}
++
+ std::shared_ptr<NmMaliTexture> NmMaliTexture::new_texture_view(uint32_t pixel_format,
+                                                                uint32_t target_dim,
+                                                                uint32_t rel_first_level,
+@@ -897,6 +1407,8 @@ std::shared_ptr<NmMaliTexture> NmMaliTexture::new_texture_view(uint32_t pixel_fo
+                                                                std::string &err,
+                                                                bool apply_swizzle,
+                                                                const uint8_t *view_swizzle) {
++    (void)set_purgeable_state(NmPurgeableState::NonVolatile);
++    has_views_.store(true, std::memory_order_release);
+     const uint32_t cur_mips = mipmap_level_count();
+     const uint32_t cur_layers = array_length();
+     if (rel_first_level >= cur_mips) {
+@@ -3115,8 +3627,141 @@ bool resolve_tex_plane(const NmMaliTexture &tex, NmBlitAspect aspect,
      return out_va != 0u && (out_bpp == 1u || out_bpp == 2u || out_bpp == 4u || out_bpp == 8u || out_bpp == 16u);
  }
  
@@ -1335,7 +2255,7 @@ index 6858d52..5a38f8c 100644
  bool NmMaliBlitEncoder::copy_from_buffer_to_texture(std::shared_ptr<NmMaliBuffer> src, uint64_t src_offset,
                                                      uint32_t src_bytes_per_row,
                                                      std::shared_ptr<NmMaliTexture> dst,
-@@ -3125,6 +3279,29 @@ bool NmMaliBlitEncoder::copy_from_buffer_to_texture(std::shared_ptr<NmMaliBuffer
+@@ -3125,6 +3770,29 @@ bool NmMaliBlitEncoder::copy_from_buffer_to_texture(std::shared_ptr<NmMaliBuffer
                                                      NmBlitAspect aspect,
                                                      uint32_t dst_level, uint32_t dst_slice) {
      if (ended_ || !src || !dst || width == 0u || height == 0u) return false;
@@ -1365,7 +2285,7 @@ index 6858d52..5a38f8c 100644
      uint64_t dst_va = 0u; uint32_t dst_stride_B = 0u, bpp = 0u, mip_w = 0u, mip_h = 0u;
      if (!resolve_tex_plane(*dst, aspect, dst_level, dst_slice, dst_va, dst_stride_B, bpp, mip_w, mip_h)) return false;
      if (dst_x + width > mip_w || dst_y + height > mip_h) return false;
-@@ -3183,6 +3360,29 @@ bool NmMaliBlitEncoder::copy_from_texture_to_buffer(std::shared_ptr<NmMaliTextur
+@@ -3183,6 +3851,29 @@ bool NmMaliBlitEncoder::copy_from_texture_to_buffer(std::shared_ptr<NmMaliTextur
                                                      NmBlitAspect aspect,
                                                      uint32_t src_level, uint32_t src_slice) {
      if (ended_ || !src || !dst || width == 0u || height == 0u) return false;
@@ -1395,7 +2315,7 @@ index 6858d52..5a38f8c 100644
      uint64_t src_va = 0u; uint32_t src_stride_B = 0u, bpp = 0u, mip_w = 0u, mip_h = 0u;
      if (!resolve_tex_plane(*src, aspect, src_level, src_slice, src_va, src_stride_B, bpp, mip_w, mip_h)) return false;
      if (src_x + width > mip_w || src_y + height > mip_h) return false;
-@@ -3237,6 +3437,10 @@ bool NmMaliBlitEncoder::copy_from_texture_to_texture(std::shared_ptr<NmMaliTextu
+@@ -3237,6 +3928,10 @@ bool NmMaliBlitEncoder::copy_from_texture_to_texture(std::shared_ptr<NmMaliTextu
                                                       uint32_t src_level, uint32_t src_slice,
                                                       uint32_t dst_level, uint32_t dst_slice) {
      if (ended_ || !src || !dst || width == 0u || height == 0u) return false;
@@ -1406,7 +2326,7 @@ index 6858d52..5a38f8c 100644
      uint64_t src_va = 0u, dst_va = 0u;
      uint32_t src_stride_B = 0u, dst_stride_B = 0u, src_bpp = 0u, dst_bpp = 0u;
      uint32_t smw = 0u, smh = 0u, dmw = 0u, dmh = 0u;
-@@ -3818,10 +4022,16 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -3818,10 +4513,16 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
      size_t cur_seg_draws = 0u;
      size_t cur_seg_ops = 0u;
      bool has_any_render = false;
@@ -1423,7 +2343,7 @@ index 6858d52..5a38f8c 100644
              max_seg_draws = std::max(max_seg_draws, cur_seg_draws);
              max_seg_ops = std::max(max_seg_ops, cur_seg_ops);
              cur_seg_draws = 0u;
-@@ -3830,6 +4040,14 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -3830,6 +4531,14 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
          }
          cur_seg_ops++;
          if (op.kind == RecordedOp::Kind::Compute) {
@@ -1438,7 +2358,7 @@ index 6858d52..5a38f8c 100644
              if (op.compute.pso && op.compute.pso->cs) {
                  const auto &sdesc = op.compute.pso->cs->desc;
                  max_tls_thread_bytes = std::max(max_tls_thread_bytes, sdesc.tls_size_bytes);
-@@ -3850,7 +4068,20 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -3850,7 +4559,20 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                  if (t && t->is_scanout()) push_unique_alias(scanout_aliases, t->host_alias_va());
              }
          } else if (op.kind == RecordedOp::Kind::RenderPass) {
@@ -1460,7 +2380,7 @@ index 6858d52..5a38f8c 100644
              for (const auto &ca : op.render_pass.pass.colors) {
                  if (ca.y_invert || ca.resolve_y_invert) cur_seg_ops += 2u;
                  if (ca.texture && ca.texture->has_gpu_rot_backing()) cur_seg_ops += 2u;
-@@ -3892,10 +4123,15 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -3892,10 +4614,15 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
          ~TempBoGuard() { if (bo.handle) be.free_bo(bo); }
      };
      if (max_tls_thread_bytes > 0u) {
@@ -1477,7 +2397,7 @@ index 6858d52..5a38f8c 100644
              if (tls_scratch_ref && tls_scratch_ref->bo.gpu_va != 0u) {
                  tls_gpu_va = tls_scratch_ref->bo.gpu_va;
              }
-@@ -3969,10 +4205,36 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -3969,10 +4696,36 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
      const uint64_t arena_bytes = std::max<uint64_t>(
          2u * 1024u * 1024u,
          align_up_u64(1024u * 1024u + uint64_t(max_seg_draws) * 8192u + uint64_t(max_seg_ops) * 16384u, 4096u));
@@ -1515,7 +2435,7 @@ index 6858d52..5a38f8c 100644
          arena_bo_ptr = q_locked->ensure_arena_bo_on_worker(arena_bytes);
      } else if (dev_->alloc_bo_uninit_with_oom_retry(arena_bytes, 4096u, temp_arena_bo)) {
          arena_bo_ptr = &temp_arena_bo;
-@@ -4794,6 +5056,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -4794,6 +5547,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                              push_unique_alias(dirty_aliases, t->host_alias_va());
                          }
                      }
@@ -1523,7 +2443,7 @@ index 6858d52..5a38f8c 100644
  
                      if (ws.cs_bufs_used >= ws.cs_bufs_pool.size()) ws.cs_bufs_pool.emplace_back();
                      auto &cs_buf_slot = ws.cs_bufs_pool[ws.cs_bufs_used++];
-@@ -4891,6 +5154,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -4891,6 +5645,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                              push_unique_alias(dirty_aliases, t->host_alias_va());
                          }
                      }
@@ -1531,7 +2451,7 @@ index 6858d52..5a38f8c 100644
                      if (r.pass.visibility_result_buffer) {
                          const auto &oq_buf = r.pass.visibility_result_buffer;
                          (void)oq_buf->sync_cpu_to_gpu(0u, oq_buf->allocation().size_bytes);
-@@ -5014,6 +5278,9 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5014,6 +5769,9 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
              if (batch_ops.empty()) continue;
  
              if (!dirty_aliases.empty()) {
@@ -1541,7 +2461,7 @@ index 6858d52..5a38f8c 100644
                  const uint64_t ts0 = now_us_steady();
                  (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
                  cb_backend_sub_us += (now_us_steady() - ts0);
-@@ -5035,6 +5302,69 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5035,6 +5793,69 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                  return;
              }
              flush_arena_to_gpu();
@@ -1611,7 +2531,7 @@ index 6858d52..5a38f8c 100644
              {
                  const uint64_t ts0 = now_us_steady();
                  const bool sub_ok = be.submit_batch(arena, bout, run_err);
-@@ -5059,6 +5389,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5059,6 +5880,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                              push_unique_alias(written_aliases, t->host_alias_va());
                          }
                      }
@@ -1619,7 +2539,7 @@ index 6858d52..5a38f8c 100644
                  } else {
                      for (auto &t : op.render_pass.shadow_writes) {
                          if (t && !t->has_gpu_rot_backing()) t->sync_shadow_out();
-@@ -5070,6 +5401,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5070,6 +5892,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                              push_unique_alias(written_aliases, t->host_alias_va());
                          }
                      }
@@ -1627,7 +2547,7 @@ index 6858d52..5a38f8c 100644
                      if (op.render_pass.pass.visibility_result_buffer) {
                          const auto &oq_buf = op.render_pass.pass.visibility_result_buffer;
                          (void)oq_buf->sync_gpu_to_cpu(0u, oq_buf->allocation().size_bytes);
-@@ -5145,6 +5477,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5145,6 +5968,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                          push_unique_alias(dirty_aliases, t->host_alias_va());
                      }
                  }
@@ -1635,7 +2555,7 @@ index 6858d52..5a38f8c 100644
                  if (!dirty_aliases.empty()) {
                      (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
                  }
-@@ -5195,6 +5528,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5195,6 +6019,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                          push_unique_alias(written_aliases, t->host_alias_va());
                      }
                  }
@@ -1643,7 +2563,7 @@ index 6858d52..5a38f8c 100644
                  if (!written_aliases.empty()) {
                      (void)be.sync_written_aliases(written_aliases.data(), static_cast<uint32_t>(written_aliases.size()));
                  }
-@@ -5248,6 +5582,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5248,6 +6073,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                          }
                      }
                  }
@@ -1651,7 +2571,7 @@ index 6858d52..5a38f8c 100644
                  if (!dirty_aliases.empty()) {
                      (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
                  }
-@@ -5375,6 +5710,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5375,6 +6201,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                          push_unique_alias(written_aliases, t->host_alias_va());
                      }
                  }
@@ -1659,7 +2579,7 @@ index 6858d52..5a38f8c 100644
                  if (!written_aliases.empty()) {
                      (void)be.sync_written_aliases(written_aliases.data(), static_cast<uint32_t>(written_aliases.size()));
                  }
-@@ -5412,7 +5748,9 @@ NmMaliQueueState::~NmMaliQueueState() {
+@@ -5412,7 +6239,9 @@ NmMaliQueueState::~NmMaliQueueState() {
          if (wls_bo.handle) { be.free_bo(wls_bo); wls_bo = {}; }
          if (geom_buf_bo.handle) { be.free_bo(geom_buf_bo); geom_buf_bo = {}; }
          if (sample_pos_bo.handle) { be.free_bo(sample_pos_bo); sample_pos_bo = {}; }
@@ -1670,7 +2590,7 @@ index 6858d52..5a38f8c 100644
          arena_shadow_buf.clear();
          arena_shadow_buf.shrink_to_fit();
      }
-@@ -5485,22 +5823,171 @@ uint64_t NmMaliQueueState::ensure_wls_bo_on_worker(uint64_t required_bytes) {
+@@ -5485,22 +6314,171 @@ uint64_t NmMaliQueueState::ensure_wls_bo_on_worker(uint64_t required_bytes) {
  
  NmGpuAllocation *NmMaliQueueState::ensure_arena_bo_on_worker(uint64_t required_bytes) {
      if (required_bytes == 0u || !dev) return nullptr;
@@ -1698,8 +2618,7 @@ index 6858d52..5a38f8c 100644
 -        arena_shadow_buf.resize(static_cast<size_t>(arena_bo.size_bytes));
 +    if (arena_shadow_buf.size() < bo.size_bytes) {
 +        arena_shadow_buf.resize(static_cast<size_t>(bo.size_bytes));
-     }
--    return &arena_bo;
++    }
 +    return &bo;
 +}
 +
@@ -1847,12 +2766,13 @@ index 6858d52..5a38f8c 100644
 +            });
 +        }
 +        pending_completions.push_back(std::move(item));
-+    }
+     }
+-    return &arena_bo;
 +    comp_cv.notify_all();
  }
  
  uint64_t NmMaliQueueState::reserve_slot(const std::shared_ptr<NmMaliCommandBuffer> &cb) {
-@@ -5628,6 +6115,20 @@ NmMaliCommandQueue::~NmMaliCommandQueue() {
+@@ -5628,6 +6606,20 @@ NmMaliCommandQueue::~NmMaliCommandQueue() {
              to_join.join();
          }
      }
@@ -1873,7 +2793,7 @@ index 6858d52..5a38f8c 100644
  }
  
  std::shared_ptr<NmMaliCommandBuffer> NmMaliCommandQueue::new_command_buffer() {
-@@ -5912,19 +6413,67 @@ uint64_t NmMaliDevice::ensure_tiler_heap_desc_bo() {
+@@ -5912,19 +6904,67 @@ uint64_t NmMaliDevice::ensure_tiler_heap_desc_bo() {
      return out_va;
  }
  
@@ -1944,7 +2864,7 @@ index 6858d52..5a38f8c 100644
                  return nullptr;
              }
          } else {
-@@ -5934,13 +6483,18 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_tls_scratch_bo(uint64_t re
+@@ -5934,13 +6974,18 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_tls_scratch_bo(uint64_t re
      auto holder = std::make_shared<NmGpuScratchBo>();
      holder->backend = backend_;
      holder->bo = bo;
@@ -1964,7 +2884,7 @@ index 6858d52..5a38f8c 100644
      if (wls_scratch_bo_ && wls_scratch_bo_->bo.handle != 0u &&
          wls_scratch_bo_->bo.size_bytes >= required_bytes) {
          return wls_scratch_bo_;
-@@ -5959,7 +6513,9 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_wls_scratch_bo(uint64_t re
+@@ -5959,7 +7004,9 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_wls_scratch_bo(uint64_t re
      auto holder = std::make_shared<NmGpuScratchBo>();
      holder->backend = backend_;
      holder->bo = bo;
@@ -1975,7 +2895,7 @@ index 6858d52..5a38f8c 100644
      return holder;
  }
  
-@@ -6198,11 +6754,10 @@ std::shared_ptr<NmMaliBuffer> NmMaliDevice::new_buffer_no_copy(void *host_ptr, u
+@@ -6198,11 +7245,10 @@ std::shared_ptr<NmMaliBuffer> NmMaliDevice::new_buffer_no_copy(void *host_ptr, u
      const uint64_t import_bytes = align_up_u64(page_off + length, 4096u);
  
      NmGpuAllocation bo{};
@@ -1991,7 +2911,7 @@ index 6858d52..5a38f8c 100644
              (void)backend_->sync_cpu_to_gpu(bo, page_off, length);
          }
          return std::make_shared<NmMaliBuffer>(shared_from_this(), bo, length, page_off, nullptr, std::move(deallocator));
-@@ -6248,7 +6803,7 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture(const NmTextureDescript
+@@ -6248,7 +7294,7 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture(const NmTextureDescript
                                                1u, 1u, 1u, NM_MALI_CSF_TILING_AFBC_16X16, &ex) == NM_MALI_CSF_OK) {
              uint64_t bytes = align_up_u64(ex.total_bytes, 4096u);
              NmGpuAllocation bo{};
@@ -2000,7 +2920,159 @@ index 6858d52..5a38f8c 100644
                  err = "newTexture(AFBC): failed to allocate AFBC BO";
                  return nullptr;
              }
-@@ -6426,6 +6981,16 @@ bool NmMaliDevice::alloc_bo_gpu_only_with_oom_retry(uint64_t size, uint64_t alig
+@@ -6334,6 +7380,141 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture_from_iosurface(
+         iosurface_id, std::move(seed_reader), is_scanout, err);
+ }
+ 
++void NmMaliDevice::register_volatile_buffer(const void *key, std::weak_ptr<NmMaliBuffer> weak, uint64_t bytes) {
++    if (!key) return;
++    std::vector<VolatileEntry> to_evict;
++    {
++        std::lock_guard<std::mutex> lk(volatile_mu_);
++        auto it = volatile_map_.find(key);
++        if (it != volatile_map_.end()) {
++            volatile_bytes_ = (volatile_bytes_ >= it->second->bytes) ? (volatile_bytes_ - it->second->bytes) : 0u;
++            volatile_lru_.erase(it->second);
++            volatile_map_.erase(it);
++        }
++        VolatileEntry e{};
++        e.key = key;
++        e.bytes = bytes;
++        e.buf = std::move(weak);
++        volatile_lru_.push_front(std::move(e));
++        volatile_map_[key] = volatile_lru_.begin();
++        volatile_bytes_ += bytes;
++        while (volatile_bytes_ > volatile_budget_bytes_ && !volatile_lru_.empty()) {
++            auto victim = std::move(volatile_lru_.back());
++            volatile_map_.erase(victim.key);
++            volatile_bytes_ = (volatile_bytes_ >= victim.bytes) ? (volatile_bytes_ - victim.bytes) : 0u;
++            volatile_lru_.pop_back();
++            to_evict.push_back(std::move(victim));
++        }
++    }
++    for (auto &v : to_evict) {
++        if (auto b = v.buf.lock()) (void)b->try_purge_backing();
++        else if (auto t = v.tex.lock()) (void)t->try_purge_backing();
++        else if (auto h = v.heap.lock()) (void)h->try_purge_backing();
++    }
++}
++
++void NmMaliDevice::register_volatile_texture(const void *key, std::weak_ptr<NmMaliTexture> weak, uint64_t bytes) {
++    if (!key) return;
++    std::vector<VolatileEntry> to_evict;
++    {
++        std::lock_guard<std::mutex> lk(volatile_mu_);
++        auto it = volatile_map_.find(key);
++        if (it != volatile_map_.end()) {
++            volatile_bytes_ = (volatile_bytes_ >= it->second->bytes) ? (volatile_bytes_ - it->second->bytes) : 0u;
++            volatile_lru_.erase(it->second);
++            volatile_map_.erase(it);
++        }
++        VolatileEntry e{};
++        e.key = key;
++        e.bytes = bytes;
++        e.tex = std::move(weak);
++        volatile_lru_.push_front(std::move(e));
++        volatile_map_[key] = volatile_lru_.begin();
++        volatile_bytes_ += bytes;
++        while (volatile_bytes_ > volatile_budget_bytes_ && !volatile_lru_.empty()) {
++            auto victim = std::move(volatile_lru_.back());
++            volatile_map_.erase(victim.key);
++            volatile_bytes_ = (volatile_bytes_ >= victim.bytes) ? (volatile_bytes_ - victim.bytes) : 0u;
++            volatile_lru_.pop_back();
++            to_evict.push_back(std::move(victim));
++        }
++    }
++    for (auto &v : to_evict) {
++        if (auto b = v.buf.lock()) (void)b->try_purge_backing();
++        else if (auto t = v.tex.lock()) (void)t->try_purge_backing();
++        else if (auto h = v.heap.lock()) (void)h->try_purge_backing();
++    }
++}
++
++void NmMaliDevice::register_volatile_heap(const void *key, std::weak_ptr<NmMaliHeap> weak, uint64_t bytes) {
++    if (!key) return;
++    std::vector<VolatileEntry> to_evict;
++    {
++        std::lock_guard<std::mutex> lk(volatile_mu_);
++        auto it = volatile_map_.find(key);
++        if (it != volatile_map_.end()) {
++            volatile_bytes_ = (volatile_bytes_ >= it->second->bytes) ? (volatile_bytes_ - it->second->bytes) : 0u;
++            volatile_lru_.erase(it->second);
++            volatile_map_.erase(it);
++        }
++        VolatileEntry e{};
++        e.key = key;
++        e.bytes = bytes;
++        e.heap = std::move(weak);
++        volatile_lru_.push_front(std::move(e));
++        volatile_map_[key] = volatile_lru_.begin();
++        volatile_bytes_ += bytes;
++        while (volatile_bytes_ > volatile_budget_bytes_ && !volatile_lru_.empty()) {
++            auto victim = std::move(volatile_lru_.back());
++            volatile_map_.erase(victim.key);
++            volatile_bytes_ = (volatile_bytes_ >= victim.bytes) ? (volatile_bytes_ - victim.bytes) : 0u;
++            volatile_lru_.pop_back();
++            to_evict.push_back(std::move(victim));
++        }
++    }
++    for (auto &v : to_evict) {
++        if (auto b = v.buf.lock()) (void)b->try_purge_backing();
++        else if (auto t = v.tex.lock()) (void)t->try_purge_backing();
++        else if (auto h = v.heap.lock()) (void)h->try_purge_backing();
++    }
++}
++
++void NmMaliDevice::unregister_volatile_resource(const void *key) {
++    if (!key) return;
++    std::lock_guard<std::mutex> lk(volatile_mu_);
++    auto it = volatile_map_.find(key);
++    if (it != volatile_map_.end()) {
++        volatile_bytes_ = (volatile_bytes_ >= it->second->bytes) ? (volatile_bytes_ - it->second->bytes) : 0u;
++        volatile_lru_.erase(it->second);
++        volatile_map_.erase(it);
++    }
++}
++
++bool NmMaliDevice::purge_volatile_resources(uint64_t target_bytes) {
++    std::vector<VolatileEntry> to_evict;
++    {
++        std::lock_guard<std::mutex> lk(volatile_mu_);
++        while (volatile_bytes_ > target_bytes && !volatile_lru_.empty()) {
++            auto victim = std::move(volatile_lru_.back());
++            volatile_map_.erase(victim.key);
++            volatile_bytes_ = (volatile_bytes_ >= victim.bytes) ? (volatile_bytes_ - victim.bytes) : 0u;
++            volatile_lru_.pop_back();
++            to_evict.push_back(std::move(victim));
++        }
++    }
++    bool any = false;
++    for (auto &v : to_evict) {
++        if (auto b = v.buf.lock()) {
++            if (b->try_purge_backing()) any = true;
++        } else if (auto t = v.tex.lock()) {
++            if (t->try_purge_backing()) any = true;
++        } else if (auto h = v.heap.lock()) {
++            if (h->try_purge_backing()) any = true;
++        }
++    }
++    return any;
++}
++
+ void NmMaliDevice::clear_iosurface_bo_cache() {
+     std::vector<std::shared_ptr<NmImportedIosurfaceBo>> evicted;
+     {
+@@ -6391,7 +7572,8 @@ bool NmMaliDevice::purge_idle_iosurface_bo_cache() {
+         }
+     }
+     const bool slab_purged = purge_idle_small_buf_slabs();
+-    if (evicted.empty() && yevicted.empty() && !slab_purged) return false;
++    const bool vol_purged = purge_volatile_resources(0u);
++    if (evicted.empty() && yevicted.empty() && !slab_purged && !vol_purged) return false;
+     /* Free evicted idle BOs outside cache locks (active weak_ptrs stay intact!) */
+     evicted.clear();
+     yevicted.clear();
+@@ -6426,6 +7608,16 @@ bool NmMaliDevice::alloc_bo_gpu_only_with_oom_retry(uint64_t size, uint64_t alig
      return false;
  }
  
@@ -2017,7 +3089,23 @@ index 6858d52..5a38f8c 100644
  std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture_from_ycbcr_iosurface(
      const NmYcbcrFormatSpec &ycbcr_spec,
      NmYcbcrMatrix matrix,
-@@ -7593,6 +8158,66 @@ std::shared_ptr<NmUploadedShaderBo> NmMaliDevice::get_empty_depth_only_fs(std::s
+@@ -6847,7 +8039,14 @@ std::shared_ptr<NmMaliHeap> NmMaliDevice::new_heap(uint64_t size, NmStorageMode
+     }
+     const uint64_t aligned = align_up_u64(size, 4096u);
+     NmGpuAllocation bo{};
+-    if (!backend_->alloc_bo(aligned, 4096u, false, bo)) {
++    bool ok = false;
++    if (storage_mode == NmStorageMode::Private) {
++        ok = alloc_bo_gpu_only_with_oom_retry(aligned, 4096u, bo);
++        if (!ok) ok = alloc_bo_with_oom_retry(aligned, 4096u, false, bo);
++    } else {
++        ok = alloc_bo_with_oom_retry(aligned, 4096u, false, bo);
++    }
++    if (!ok) {
+         err = "newHeap: backend alloc_bo failed";
+         return nullptr;
+     }
+@@ -7593,6 +8792,66 @@ std::shared_ptr<NmUploadedShaderBo> NmMaliDevice::get_empty_depth_only_fs(std::s
      return empty_depth_only_fs_;
  }
  

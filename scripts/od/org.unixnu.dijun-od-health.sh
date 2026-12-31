@@ -1,12 +1,13 @@
 #!/bin/sh
 # Self-healing watchdog & first-boot ESP staging bootstrap for Xiaomi 15S Pro (dijun) macOS 27.3:
 #   0. Runs org.unixnu.dijun-esp-bootstrap.pl on boot to import any Android/WoA-staged
-#      firmware/TA/calibration/overlay files from ESP and immediately clean them from ESP.
-#   1. Early-boot opendirectoryd SystemCache refresh wedges (UID 501 / _trustd)
-#      that stall getpwuid/getpwnam and deadlock dasd/cloudd/accountsd/akd.
+#      firmware/TA/calibration/overlay/oobe-user-seed files from ESP and immediately clean them.
+#   1. Early-boot & post-respawn opendirectoryd SystemCache refresh wedges
+#      (UID 501 / _mbsetupuser (OOBE UID 248) / _trustd) that stall loginwindow
+#      Setup Assistant handoff or deadlock dasd/cloudd/accountsd/akd.
 #   2. Early-boot iconservicesagent ClearCacheOperation <-> tccd.system sandbox
 #      XPC deadlock that freezes Activity Monitor, Dock, and System Settings tabs.
-#   3. Early-boot nehelper self-reentrancy loop that stalls App Store / nsurlsessiond.
+#   3. nehelper macOS 27.3 beta self-reentrancy deadlock (App Store / nsurlsessiond).
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 LOG=/var/log/dijun-od-health.log
 
@@ -17,6 +18,7 @@ if [ -x /Library/PrivilegedHelperTools/org.unixnu.dijun-esp-bootstrap.pl ]; then
 fi
 
 RESTART_WHITELIST="dasd cloudd accountsd secd akd bird apsd coreduetd duetexpertd nsurlsessiond"
+LAST_OD_PID=""
 
 is_whitelisted() {
     case " $RESTART_WHITELIST " in
@@ -103,7 +105,17 @@ check_and_heal_nehelper() {
 
 check_and_heal() {
     reason="$1"
+    cur_od_pid=$(/usr/bin/pgrep -x opendirectoryd 2>/dev/null | /usr/bin/head -n 1 || echo "")
+    od_respawned=0
+    if [ -n "$cur_od_pid" ] && [ -n "$LAST_OD_PID" ] && [ "$cur_od_pid" != "$LAST_OD_PID" ]; then
+        od_respawned=1
+    fi
+    if [ -n "$cur_od_pid" ]; then
+        LAST_OD_PID="$cur_od_pid"
+    fi
+
     ms501=$(probe_lookup_ms 'getpwuid(501)')
+    msmb=$(probe_lookup_ms 'getpwnam("_mbsetupuser")')
     mstr=$(probe_lookup_ms 'getpwnam("_trustd")')
     stale=0
     u501=$(/usr/bin/id -un 501 2>/dev/null || echo "")
@@ -124,10 +136,11 @@ check_and_heal() {
         has_stuck=1
     fi
 
-    if [ "$ms501" -ge 250 ] || [ "$mstr" -ge 250 ] || [ "$stale" -eq 1 ] || [ "$has_stuck" -eq 1 ]; then
+    if [ "$od_respawned" -eq 1 ] || [ "$ms501" -ge 250 ] || [ "$msmb" -ge 250 ] || [ "$mstr" -ge 250 ] || [ "$stale" -eq 1 ] || [ "$has_stuck" -eq 1 ]; then
         /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
         sleep 1
         ms501_2=$(probe_lookup_ms 'getpwuid(501)')
+        msmb_2=$(probe_lookup_ms 'getpwnam("_mbsetupuser")')
         mstr_2=$(probe_lookup_ms 'getpwnam("_trustd")')
 
         kicked=""
@@ -150,13 +163,20 @@ check_and_heal() {
             IFS="$OLDIFS"
         fi
 
-        printf '%s [%s] healed od: ms501=%s->%s mstr=%s->%s lr=%s kicked=[%s]\n' \
-            "$(date '+%Y-%m-%d %H:%M:%S')" "$reason" "$ms501" "$ms501_2" "$mstr" "$mstr_2" "$lr" "$kicked" >> "$LOG"
+        printf '%s [%s] healed od (respawn=%s pid=%s): ms501=%s->%s msmb=%s->%s mstr=%s->%s lr=%s kicked=[%s]\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S')" "$reason" "$od_respawned" "$cur_od_pid" \
+            "$ms501" "$ms501_2" "$msmb" "$msmb_2" "$mstr" "$mstr_2" "$lr" "$kicked" >> "$LOG"
     fi
 
     check_and_heal_iconservices "$reason"
     check_and_heal_nehelper "$reason"
 }
+
+WAS_OOBE=0
+if [ ! -f /private/var/db/.AppleSetupDone ]; then
+    WAS_OOBE=1
+    /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+fi
 
 sleep 6
 check_and_heal "boot+6s"
@@ -165,6 +185,21 @@ check_and_heal "boot+18s"
 sleep 12
 check_and_heal "boot+30s"
 while true; do
-    sleep 180
-    check_and_heal "periodic"
+    if [ ! -f /private/var/db/.AppleSetupDone ]; then
+        WAS_OOBE=1
+        sleep 15
+        check_and_heal "oobe-watch"
+    elif [ "$WAS_OOBE" -eq 1 ]; then
+        WAS_OOBE=0
+        /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+        sleep 5
+        check_and_heal "post-oobe+5s"
+        sleep 10
+        check_and_heal "post-oobe+15s"
+        sleep 15
+        check_and_heal "post-oobe+30s"
+    else
+        sleep 180
+        check_and_heal "periodic"
+    fi
 done
