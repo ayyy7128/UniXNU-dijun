@@ -793,7 +793,7 @@ sub extract_xnu_args_from_toml {
     my @sections = split(/(?=^\[\[entry\]\])/m, $toml_txt);
     for my $sec (@sections) {
         next unless $sec =~ /^\[\[entry\]\]/;
-        if ($sec =~ /^id\s*=\s*"xnu"\s*$/m && $sec =~ /^args\s*=\s*"([^"\n]*)"\s*$/m) {
+        if ($sec =~ /^id[ \t]*=[ \t]*"xnu"[ \t]*$/m && $sec =~ /^args[ \t]*=[ \t]*"([^"\n]*)"[ \t]*$/m) {
             my $args = $1;
             die "更新包 unixnu.toml args 含未替换模板占位符" if $args =~ /\{\{[A-Z0-9_]+\}\}/;
             # Safety: strip any data-reset flag on OTA update!
@@ -810,19 +810,26 @@ sub surgical_update_unixnu_toml {
     my ($cur_toml, $new_template_toml) = @_;
     my $new_args = extract_xnu_args_from_toml($new_template_toml);
     $cur_toml =~ s/\r\n/\n/g;
+    # Self-heal if an earlier buggy updater glued `"[[entry]]` onto the args line
+    $cur_toml =~ s/"\[\[entry\]\]/"\n[[entry]]/g;
     my @sections = split(/(?=^\[\[entry\]\])/m, $cur_toml);
     my $replaced = 0;
     for my $sec (@sections) {
-        if ($sec =~ /^\[\[entry\]\]/ && $sec =~ /^id\s*=\s*"xnu"\s*$/m) {
-            if ($sec =~ s/^args\s*=\s*"[^"\n]*"\s*$/args = "$new_args"/m) {
+        if ($sec =~ /^\[\[entry\]\]/ && $sec =~ /^id[ \t]*=[ \t]*"xnu"[ \t]*$/m) {
+            # CRITICAL: use [ \t]*$ (horizontal whitespace ONLY), NEVER \s*$ which eats \n and glues [[entry]]!
+            if ($sec =~ s/^args[ \t]*=[ \t]*"[^"\n]*"[ \t]*$/args = "$new_args"/m) {
                 $replaced = 1;
             }
         }
+        $sec .= "\n" if length($sec) > 0 && $sec !~ /\n\z/;
     }
     die "当前 ESP unixnu.toml 中未找到 [[entry]] id=\"xnu\"，拒绝盲写！" unless $replaced;
     my $out = join('', @sections);
     die "合并后 unixnu.toml 含非法占位符" if $out =~ /\{\{[A-Z0-9_]+\}\}/;
     die "合并后 unixnu.toml 含 CRLF" if $out =~ /\r/;
+    die "合并后 unixnu.toml 发生 [[entry]] 黏连，已拦截！" if $out =~ /[^\n]\[\[entry\]\]/;
+    die "合并后 unixnu.toml 丢失 [storage] LBA 配置，已拦截！"
+        unless $out =~ /^first_lba[ \t]*=[ \t]*\d+/m && $out =~ /^last_lba[ \t]*=[ \t]*\d+/m;
     return ($out, $new_args);
 }
 
