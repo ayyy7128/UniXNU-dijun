@@ -591,8 +591,12 @@ sub apply_overlay_tar {
     };
     $walk->($out_dir, '');
 
+    my $installed_login_kb = 0;
     for my $it (@items) {
         my ($src, $dest) = @$it;
+        $installed_login_kb = 1
+            if $dest eq '/Library/LaunchAgents/org.unixnu.dijun-login-keyboard.plist'
+            || $dest eq '/Library/LaunchAgents/org.unixnu.jinghu-login-keyboard.plist';
         if ($DRY_RUN) {
             log_msg("[DRY-RUN] would install overlay $dest");
             next;
@@ -639,7 +643,7 @@ sub apply_overlay_tar {
         }
         log_msg("installed overlay $dest");
     }
-    return scalar(@items);
+    return (scalar(@items), $installed_login_kb);
 }
 
 sub ensure_touchid_host_prereqs {
@@ -998,11 +1002,18 @@ my $need_loginwindow_reload = 0;
 
 # 1. O1 Deployer first-boot system_overlay tar
 if (exists $staged{'EFI/UniXNU/Payloads/o1-system-overlay.tar'}) {
-    my $ok = eval { apply_overlay_tar($staged{'EFI/UniXNU/Payloads/o1-system-overlay.tar'}); 1 };
-    if ($ok) {
+    my ($cnt, $installed_login_kb) = eval { apply_overlay_tar($staged{'EFI/UniXNU/Payloads/o1-system-overlay.tar'}) };
+    if (!$@) {
         push @to_clean, 'EFI/UniXNU/Payloads/o1-system-overlay.tar';
         push @to_clean, 'EFI/UniXNU/Payloads/oobe-seed-manifest.json'
             if exists $staged{'EFI/UniXNU/Payloads/oobe-seed-manifest.json'};
+        if ($installed_login_kb && -f '/private/var/db/.AppleSetupDone') {
+            my $con_user = `/usr/bin/stat -f '%Su' /dev/console 2>/dev/null` // '';
+            chomp $con_user;
+            if ($con_user eq '' || $con_user eq 'root' || $con_user eq 'loginwindow') {
+                $need_loginwindow_reload = 1;
+            }
+        }
     } else {
         log_msg("ERROR applying o1-system-overlay.tar: $@");
     }
