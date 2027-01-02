@@ -20,7 +20,7 @@
 | **XNU 27.3 内核、10 核 AMP & 11.81 GiB 内存** | ✅ | 10 核 SMP + 24 MHz 时基、16 GiB LPDDR5T Bank 1 连续可用 **11.81 GiB** (`owned_memory_size=0x2F4000000`，完全避开 `0xC0000000..0xFFFFFFFF` MMIO)、`0xA0040000` RAMOOPS 崩溃日志 |
 | **UFS 4.1 持久化存储（零改 GPT）** | ✅ | 动态匹配 LUN2 (`sdc`) 独立分区 (`unixnu` / `linux`) + 6 层硬件写围栏 (`JinghuShngPartition.h`) + `SHNGROOT v2` 锚定槽与持久化 APFS Data，支持围栏化 ESP Wi-Fi OTA 刷写 |
 | **1440×3200 120Hz 竖屏 OLED** | ✅ | RT (`pri=81`) DPU TBU 零拷贝直出、14-bit DBV 原生亮度调节、SensorHub 光线传感器 (`ALS`)、瞬态保帧防闪屏 |
-| **Immortalis-G925 MC16 GPU (`NativeMaliMetalV2`)** | ⚠️ | WindowServer、桌面、Safari、常规应用 120Hz 硬件加速流畅，TILER_OOM 动态 Chunk 扩容、AFBC 16×16、CSF 硬件复位自愈；**已知渲染局限见下方** |
+| **Immortalis-G925 MC16 GPU (`NativeMaliMetalV2`)** | ⚠️ | WindowServer、桌面、Safari、常规应用 120Hz 硬件加速流畅，TILER_OOM 动态 Chunk 扩容、AFBC 16×16、CSF 硬件复位自愈；源码已同步 `UniXNU-jinghu` v1.0.9 **Stage 2O 跨进程 IOSurface 同步（防黑壁纸/闪屏）+ Stage 2P-r2 唯一 CSG 槽位优先级（防登录风暴 `blk=0x5` 死锁）+ Mali KMD V28**（待 Linux/macOS 环境重编 `kernel.macho` 与 `NativeMaliMetalV2.bundle` 打包发布） |
 | **VC9000D 4K 10-bit 硬件视频解码** | ✅ | H.264 / HEVC 8-bit & 10-bit 4K 硬解，空闲自动下电 |
 | **MT6639 Wi-Fi 7 & 蓝牙 (`UART3 4Mbps`)** | ✅ | PCIe1 MT6639 Wi-Fi 7 (`en0 IOBuiltin/IOPrimaryInterface`) + `/dev/cu.BLTH` Type-0 `bluetoothd` |
 | **Synaptics S3910P 多点触控、锁屏虚拟键盘 & 物理按键** | ✅ | SPI 触控原生 HID、屏下指纹圆区 (`(720, 2502)`, `r=195px`) 内核级 FOD 触摸拦截门控、LoginWindow 锁屏自动弹出原生辅助功能虚拟键盘 (`dijun-login-kb`)、SPMI 电源/音量键与硬件 RTC |

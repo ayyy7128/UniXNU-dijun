@@ -53,6 +53,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "air_to_nir/air_to_nir_cabi.h"
 #include "nm_mali_runtime.hpp"
 #include "nm_mali_xring_backend.hpp"
 
@@ -116,7 +117,60 @@ bool isBackboarddProcess() {
     return prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0);
 }
 
+bool isFlutterProcess() {
+    static std::atomic<bool> sFound{false};
+    static std::atomic<uint32_t> sCheckedImageCount{0u};
+    if (__builtin_expect(sFound.load(std::memory_order_acquire), 0)) {
+        return true;
+    }
+    const uint32_t imgCount = _dyld_image_count();
+    if (__builtin_expect(imgCount == sCheckedImageCount.load(std::memory_order_acquire), 1)) {
+        return false;
+    }
+    bool found = false;
+    for (uint32_t i = 0u; i < imgCount; ++i) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "FlutterMacOS") != nullptr) {
+            found = true;
+            break;
+        }
+    }
+    if (found) {
+        sFound.store(true, std::memory_order_release);
+    }
+    sCheckedImageCount.store(imgCount, std::memory_order_release);
+    return found;
+}
+
+bool isElectronOrCefProcess() {
+    static std::atomic<bool> sFound{false};
+    static std::atomic<uint32_t> sCheckedImageCount{0u};
+    if (__builtin_expect(sFound.load(std::memory_order_acquire), 0)) {
+        return true;
+    }
+    const uint32_t imgCount = _dyld_image_count();
+    if (__builtin_expect(imgCount == sCheckedImageCount.load(std::memory_order_acquire), 1)) {
+        return false;
+    }
+    bool found = false;
+    for (uint32_t i = 0u; i < imgCount; ++i) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && (strstr(name, "Electron Framework") != nullptr ||
+                     strstr(name, "Chromium Embedded Framework") != nullptr ||
+                     strstr(name, "nwjs Framework") != nullptr)) {
+            found = true;
+            break;
+        }
+    }
+    if (found) {
+        sFound.store(true, std::memory_order_release);
+    }
+    sCheckedImageCount.store(imgCount, std::memory_order_release);
+    return found;
+}
+
 bool isHeavyGpuAppProcess() {
+    if (isFlutterProcess() || isElectronOrCefProcess()) return true;
     const char *prog = getprogname();
     if (!prog) return false;
     return strcmp(prog, "Safari") == 0 ||
@@ -135,6 +189,8 @@ bool isHeavyGpuAppProcess() {
            strcmp(prog, "Installer Progress") == 0 ||
            strcmp(prog, "QQMusic") == 0 ||
            strcmp(prog, "Photos") == 0 ||
+           strcmp(prog, "Maps") == 0 ||
+           strcmp(prog, "Weather") == 0 ||
            strncmp(prog, "Wallpaper", 9) == 0 ||
            strstr(prog, "Settings") != nullptr ||
            strstr(prog, "SettingsExtension") != nullptr ||
@@ -1145,6 +1201,48 @@ uint32_t mtlDataTypeToAirFcType(NSUInteger dt, uint32_t &outBytes) {
     }
 }
 
+static MTLDataType airFcTypeToMtlDataType(uint32_t airType) {
+    switch (airType) {
+    case 1u:  return static_cast<MTLDataType>(53); /* Bool */
+    case 2u:  return static_cast<MTLDataType>(45); /* Char */
+    case 3u:  return static_cast<MTLDataType>(49); /* UChar */
+    case 4u:  return static_cast<MTLDataType>(37); /* Short */
+    case 5u:  return static_cast<MTLDataType>(41); /* UShort */
+    case 6u:  return static_cast<MTLDataType>(29); /* Int */
+    case 7u:  return static_cast<MTLDataType>(33); /* UInt */
+    case 8u:  return static_cast<MTLDataType>(16); /* Half */
+    case 9u:  return static_cast<MTLDataType>(3);  /* Float */
+    case 10u: return static_cast<MTLDataType>(4);  /* Float2 */
+    case 11u: return static_cast<MTLDataType>(5);  /* Float3 */
+    case 12u: return static_cast<MTLDataType>(6);  /* Float4 */
+    case 13u: return static_cast<MTLDataType>(17); /* Half2 */
+    case 14u: return static_cast<MTLDataType>(18); /* Half3 */
+    case 15u: return static_cast<MTLDataType>(19); /* Half4 */
+    case 16u: return static_cast<MTLDataType>(30); /* Int2 */
+    case 17u: return static_cast<MTLDataType>(31); /* Int3 */
+    case 18u: return static_cast<MTLDataType>(32); /* Int4 */
+    case 19u: return static_cast<MTLDataType>(34); /* UInt2 */
+    case 20u: return static_cast<MTLDataType>(35); /* UInt3 */
+    case 21u: return static_cast<MTLDataType>(36); /* UInt4 */
+    case 22u: return static_cast<MTLDataType>(38); /* Short2 */
+    case 23u: return static_cast<MTLDataType>(39); /* Short3 */
+    case 24u: return static_cast<MTLDataType>(40); /* Short4 */
+    case 25u: return static_cast<MTLDataType>(42); /* UShort2 */
+    case 26u: return static_cast<MTLDataType>(43); /* UShort3 */
+    case 27u: return static_cast<MTLDataType>(44); /* UShort4 */
+    case 28u: return static_cast<MTLDataType>(46); /* Char2 */
+    case 29u: return static_cast<MTLDataType>(47); /* Char3 */
+    case 30u: return static_cast<MTLDataType>(48); /* Char4 */
+    case 31u: return static_cast<MTLDataType>(50); /* UChar2 */
+    case 32u: return static_cast<MTLDataType>(51); /* UChar3 */
+    case 33u: return static_cast<MTLDataType>(52); /* UChar4 */
+    case 34u: return static_cast<MTLDataType>(54); /* Bool2 */
+    case 35u: return static_cast<MTLDataType>(55); /* Bool3 */
+    case 36u: return static_cast<MTLDataType>(56); /* Bool4 */
+    default:  return MTLDataTypeNone;
+    }
+}
+
 uint32_t mtlPixelFormatToCsf(MTLPixelFormat fmt) {
     switch (static_cast<NSUInteger>(fmt)) {
     case MTLPixelFormatA8Unorm:               return NM_MALI_CSF_FMT_A8_UNORM;
@@ -1992,6 +2090,16 @@ extern "C" __attribute__((visibility("default"))) bool nmv2_should_handle_curren
 
 static uint64_t nmv2TextureResourceID(NativeMaliMetalV2Device *dev, const std::shared_ptr<NmMaliTexture> &tex);
 static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::shared_ptr<NmMaliSampler> &smp);
+static void nmv2DiagLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static bool nmv2IsWeatherProcess() {
+    static int sWeather = -1;
+    if (__builtin_expect(sWeather < 0, 0)) {
+        const char *env = getenv("NM_MALI_V2_DIAG");
+        const char *prog = getprogname();
+        sWeather = (env && env[0] == '1' && prog && strcmp(prog, "Weather") == 0) ? 1 : 0;
+    }
+    return sWeather == 1;
+}
 
 /* Base Metal object with safe missing-selector forwarding probe (never throws NSInvalidArgumentException!) */
 @interface NMV2Object : NSObject
@@ -2562,6 +2670,15 @@ private:
 - (MTLResourceID)gpuResourceID {
     MTLResourceID rid{};
     rid._impl = nmv2TextureResourceID(self.device, _impl);
+    if (nmv2IsWeatherProcess() && _impl && _impl->format() >= 50u) {
+        static std::atomic<uint32_t> sWTexRid{0u};
+        const uint32_t n = sWTexRid.fetch_add(1u);
+        if (n < 20u) {
+            nmv2DiagLog("W_TEX_RID #%u fmt=%u %ux%u mips=%u rid=%llu",
+                        n, _impl->format(), _impl->width(), _impl->height(),
+                        _impl->mipmap_level_count(), (unsigned long long)rid._impl);
+        }
+    }
     return rid;
 }
 
@@ -3022,6 +3139,10 @@ static bool nmv2ArgDescTypeSizeAlign(MTLDataType dt,
                        layoutIndex:(uint32_t)layoutIndex;
 + (instancetype)_encoderWithDevice:(NativeMaliMetalV2Device *)device
                        descriptors:(NSArray<MTLArgumentDescriptor *> *)arguments;
++ (instancetype)_encoderWithDevice:(NativeMaliMetalV2Device *)device
+                        structType:(MTLStructType *)rootStruct
+                          dataSize:(uint32_t)hintSize
+                         alignment:(uint32_t)hintAlign;
 - (NSUInteger)encodedLength;
 - (NSUInteger)alignment;
 - (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer offset:(NSUInteger)offset;
@@ -3068,27 +3189,30 @@ static bool nmv2ArgDescTypeSizeAlign(MTLDataType dt,
 + (instancetype)_encoderWithDevice:(NativeMaliMetalV2Device *)device
                        descriptors:(NSArray<MTLArgumentDescriptor *> *)arguments {
     if (!arguments || arguments.count == 0u) return nil;
+    NSArray<MTLArgumentDescriptor *> *sorted = [arguments sortedArrayUsingComparator:^NSComparisonResult(MTLArgumentDescriptor *a, MTLArgumentDescriptor *b) {
+        if (a.index < b.index) return NSOrderedAscending;
+        if (a.index > b.index) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
     auto table = std::make_shared<NMV2ArgBufTable>();
     uint64_t cursor = 0ULL;
     uint64_t maxAlign = 1ULL;
-    bool inConstBlock = false;
-    for (MTLArgumentDescriptor *d in arguments) {
+    for (MTLArgumentDescriptor *d in sorted) {
         if (!d) return nil;
         uint64_t elemSize = 0ULL, natAlign = 1ULL;
         uint32_t kind = NM_MALI_ARGBUF_CONSTANT;
         if (!nmv2ArgDescTypeSizeAlign(d.dataType, elemSize, natAlign, kind)) {
+            if (nmv2IsWeatherProcess()) {
+                nmv2DiagLog("W_ARGENC_DESC_FAIL idx=%lu dt=%lu arr=%lu blkAl=%lu",
+                            (unsigned long)d.index, (unsigned long)d.dataType,
+                            (unsigned long)d.arrayLength, (unsigned long)d.constantBlockAlignment);
+            }
             return nil;
         }
         uint64_t align = natAlign;
         if (kind == NM_MALI_ARGBUF_CONSTANT) {
             const uint64_t blkAlign = static_cast<uint64_t>(d.constantBlockAlignment);
-            if (blkAlign != 0ULL) {
-                if (inConstBlock) return nil;
-                if (blkAlign > align) align = blkAlign;
-            }
-            inConstBlock = true;
-        } else {
-            inConstBlock = false;
+            if (blkAlign > align) align = blkAlign;
         }
         const uint64_t count = (d.arrayLength > 0u) ? static_cast<uint64_t>(d.arrayLength) : 1ULL;
         const uint64_t mask = (align > 0ULL) ? (align - 1ULL) : 0ULL;
@@ -3106,7 +3230,7 @@ static bool nmv2ArgDescTypeSizeAlign(MTLDataType dt,
             });
         }
         cursor = offset + count * elemSize;
-        if (natAlign > maxAlign) maxAlign = natAlign;
+        if (align > maxAlign) maxAlign = align;
     }
     const uint64_t finMask = maxAlign - 1ULL;
     if (cursor > UINT32_MAX - finMask) return nil;
@@ -3114,7 +3238,143 @@ static bool nmv2ArgDescTypeSizeAlign(MTLDataType dt,
     table->layouts.push_back(NmMaliArgBufLayout{
         encodedLen, static_cast<uint32_t>(maxAlign), 0u, static_cast<uint32_t>(table->slots.size()),
     });
-    return [self _encoderWithDevice:device table:std::move(table) layoutIndex:0u];
+    NMV2ArgumentEncoder *res = [self _encoderWithDevice:device table:std::move(table) layoutIndex:0u];
+    if (nmv2IsWeatherProcess()) {
+        static std::atomic<uint32_t> sWDesc{0u};
+        if (sWDesc.fetch_add(1u) < 20u) {
+            nmv2DiagLog("W_ARGENC_DESC cnt=%lu -> enc=%p elen=%u",
+                        (unsigned long)sorted.count, res, encodedLen);
+        }
+    }
+    return res;
+}
+
++ (instancetype)_encoderWithDevice:(NativeMaliMetalV2Device *)device
+                        structType:(MTLStructType *)rootStruct
+                          dataSize:(uint32_t)hintSize
+                         alignment:(uint32_t)hintAlign {
+    if (!rootStruct) return nil;
+    auto table = std::make_shared<NMV2ArgBufTable>();
+
+    std::function<uint32_t(MTLStructType *, uint32_t, uint32_t, int)> buildLayout =
+        [&](MTLStructType *st, uint32_t szHint, uint32_t alHint, int depth) -> uint32_t {
+            if (!st || depth > 8) return UINT32_MAX;
+            const uint32_t layIdx = static_cast<uint32_t>(table->layouts.size());
+            table->layouts.push_back(NmMaliArgBufLayout{0u, 1u, 0u, 0u});
+
+            std::vector<NmMaliArgBufSlot> localSlots;
+            uint32_t maxEnd = szHint;
+            uint32_t maxAl = (alHint > 0u) ? alHint : 1u;
+
+            std::function<void(MTLStructType *, uint32_t, uint32_t, int)> walkStruct =
+                [&](MTLStructType *cur, uint32_t baseOff, uint32_t idxDelta, int wdepth) {
+                    if (!cur || wdepth > 8) return;
+                    NSArray<MTLStructMember *> *mems = [cur members];
+                    for (MTLStructMember *m in mems) {
+                        if (!m) continue;
+                        const uint32_t off = baseOff + static_cast<uint32_t>(m.offset);
+                        const MTLDataType dt = m.dataType;
+                        const uint32_t argIdx = static_cast<uint32_t>(m.argumentIndex) + idxDelta;
+                        if (dt == MTLDataTypeStruct) {
+                            MTLStructType *sub = [m structType];
+                            if (sub) {
+                                NSArray<MTLStructMember *> *smems = [sub members];
+                                uint32_t subDelta = idxDelta;
+                                if (smems.count > 0u && smems[0].argumentIndex < m.argumentIndex) {
+                                    subDelta = idxDelta + static_cast<uint32_t>(m.argumentIndex);
+                                }
+                                walkStruct(sub, off, subDelta, wdepth + 1);
+                            }
+                        } else if (dt == MTLDataTypeArray) {
+                            MTLArrayType *at = [m arrayType];
+                            if (!at) continue;
+                            const uint32_t alen = static_cast<uint32_t>(at.arrayLength);
+                            uint32_t stride = static_cast<uint32_t>(at.stride);
+                            const uint32_t idxStride = static_cast<uint32_t>(at.argumentIndexStride);
+                            const MTLDataType edt = at.elementType;
+                            if (edt == MTLDataTypeStruct && [at elementStructType]) {
+                                MTLStructType *est = [at elementStructType];
+                                const size_t before0 = localSlots.size();
+                                if (alen > 0u) {
+                                    NSArray<MTLStructMember *> *emems = [est members];
+                                    uint32_t subDelta = idxDelta;
+                                    if (emems.count > 0u && emems[0].argumentIndex < m.argumentIndex) {
+                                        subDelta = idxDelta + static_cast<uint32_t>(m.argumentIndex);
+                                    }
+                                    walkStruct(est, off, subDelta, wdepth + 1);
+                                    const uint32_t span = idxStride ? idxStride : std::max<uint32_t>(1u, static_cast<uint32_t>(localSlots.size() - before0));
+                                    for (uint32_t k = 1u; k < alen; ++k) {
+                                        walkStruct(est, off + k * stride, subDelta + k * span, wdepth + 1);
+                                    }
+                                }
+                                maxEnd = std::max<uint32_t>(maxEnd, off + alen * stride);
+                            } else {
+                                uint64_t elemSz = 0ULL, natAl = 1ULL;
+                                uint32_t kind = NM_MALI_ARGBUF_CONSTANT;
+                                if (!nmv2ArgDescTypeSizeAlign(edt, elemSz, natAl, kind)) continue;
+                                if (stride == 0u) stride = static_cast<uint32_t>(elemSz);
+                                uint32_t nestedLay = UINT32_MAX;
+                                if (kind == NM_MALI_ARGBUF_BUFFER && [at elementPointerType] &&
+                                    [[at elementPointerType] elementStructType]) {
+                                    MTLPointerType *ept = [at elementPointerType];
+                                    nestedLay = buildLayout([ept elementStructType],
+                                                            static_cast<uint32_t>(ept.dataSize),
+                                                            static_cast<uint32_t>(ept.alignment),
+                                                            depth + 1);
+                                }
+                                const uint32_t stepIdx = idxStride ? idxStride : 1u;
+                                for (uint32_t k = 0u; k < alen; ++k) {
+                                    localSlots.push_back(NmMaliArgBufSlot{
+                                        argIdx + k * stepIdx,
+                                        kind,
+                                        off + k * stride,
+                                        static_cast<uint32_t>(elemSz),
+                                        nestedLay,
+                                    });
+                                }
+                                maxEnd = std::max<uint32_t>(maxEnd, off + alen * stride);
+                                if (natAl > maxAl) maxAl = static_cast<uint32_t>(natAl);
+                            }
+                        } else if (dt == MTLDataTypePointer) {
+                            uint32_t nestedLay = UINT32_MAX;
+                            MTLPointerType *pt = [m pointerType];
+                            if (pt && [pt elementStructType]) {
+                                nestedLay = buildLayout([pt elementStructType],
+                                                        static_cast<uint32_t>(pt.dataSize),
+                                                        static_cast<uint32_t>(pt.alignment),
+                                                        depth + 1);
+                            }
+                            localSlots.push_back(NmMaliArgBufSlot{argIdx, NM_MALI_ARGBUF_BUFFER, off, 8u, nestedLay});
+                            maxEnd = std::max<uint32_t>(maxEnd, off + 8u);
+                            if (8u > maxAl) maxAl = 8u;
+                        } else {
+                            uint64_t elemSz = 0ULL, natAl = 1ULL;
+                            uint32_t kind = NM_MALI_ARGBUF_CONSTANT;
+                            if (nmv2ArgDescTypeSizeAlign(dt, elemSz, natAl, kind)) {
+                                localSlots.push_back(NmMaliArgBufSlot{
+                                    argIdx, kind, off, static_cast<uint32_t>(elemSz), UINT32_MAX,
+                                });
+                                maxEnd = std::max<uint32_t>(maxEnd, off + static_cast<uint32_t>(elemSz));
+                                if (natAl > maxAl) maxAl = static_cast<uint32_t>(natAl);
+                            }
+                        }
+                    }
+                };
+
+            walkStruct(st, 0u, 0u, 0);
+            const uint32_t mask = (maxAl > 1u) ? (maxAl - 1u) : 0u;
+            const uint32_t encLen = (maxEnd + mask) & ~mask;
+            const uint32_t start = static_cast<uint32_t>(table->slots.size());
+            table->slots.insert(table->slots.end(), localSlots.begin(), localSlots.end());
+            table->layouts[layIdx] = NmMaliArgBufLayout{
+                encLen, maxAl, start, static_cast<uint32_t>(localSlots.size()),
+            };
+            return layIdx;
+        };
+
+    const uint32_t rootLay = buildLayout(rootStruct, hintSize, hintAlign, 0);
+    if (rootLay == UINT32_MAX || table->layouts.empty()) return nil;
+    return [self _encoderWithDevice:device table:std::move(table) layoutIndex:rootLay];
 }
 
 - (NSUInteger)encodedLength { return _encodedLength; }
@@ -3156,11 +3416,38 @@ static bool nmv2ArgDescTypeSizeAlign(MTLDataType dt,
 }
 
 - (void)_writeHandle:(uint64_t)word expectedKind:(uint32_t)kind atIndex:(NSUInteger)index {
-    if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) return;
+    if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) {
+        if (nmv2IsWeatherProcess()) {
+            static std::atomic<uint32_t> sRejBuf{0u};
+            if (sRejBuf.fetch_add(1u) < 20u) {
+                nmv2DiagLog("ARGENC_REJ_NOBUF idx=%lu kind=%u hasBuf=%d hasPtr=%d elen=%lu",
+                            (unsigned long)index, kind, _argBuffer != nil, _argBasePtr != nullptr, (unsigned long)_encodedLength);
+            }
+        }
+        return;
+    }
     auto it = _slotMap.find(static_cast<uint32_t>(index));
-    if (it == _slotMap.end()) return;
+    if (it == _slotMap.end()) {
+        if (nmv2IsWeatherProcess()) {
+            static std::atomic<uint32_t> sRejMiss{0u};
+            if (sRejMiss.fetch_add(1u) < 20u) {
+                nmv2DiagLog("ARGENC_REJ_MISS idx=%lu kind=%u slots=%zu elen=%lu",
+                            (unsigned long)index, kind, _slotMap.size(), (unsigned long)_encodedLength);
+            }
+        }
+        return;
+    }
     const NmMaliArgBufSlot &s = it->second;
-    if (s.kind != kind || s.byte_size != 8u) return;
+    if (s.kind != kind || s.byte_size != 8u) {
+        if (nmv2IsWeatherProcess()) {
+            static std::atomic<uint32_t> sRejKind{0u};
+            if (sRejKind.fetch_add(1u) < 20u) {
+                nmv2DiagLog("ARGENC_REJ_KIND idx=%lu expKind=%u slotKind=%u ssz=%u soff=%u",
+                            (unsigned long)index, kind, s.kind, s.byte_size, s.byte_offset);
+            }
+        }
+        return;
+    }
     if (static_cast<NSUInteger>(s.byte_offset) > _encodedLength ||
         8u > _encodedLength - static_cast<NSUInteger>(s.byte_offset)) {
         return;
@@ -3177,8 +3464,9 @@ static bool nmv2ArgDescTypeSizeAlign(MTLDataType dt,
     if (![(id)buffer isKindOfClass:[NMV2Buffer class]]) return;
     NMV2Buffer *nb = (NMV2Buffer *)buffer;
     if (!nb->_impl || offset > nb->_impl->length()) return;
-    /* Boot 70: flush host-imported NoCopy buffer before bindless GPU read */
-    if (nb->_impl->is_host_imported()) {
+    if (nb->_impl->is_wc_staged()) {
+        nb->_impl->stage_host_to_wc();
+    } else if (nb->_impl->is_host_imported()) {
         (void)nb->_impl->sync_cpu_to_gpu(0u, nb->_impl->length());
     }
     [self _writeHandle:(nb->_impl->gpu_va() + static_cast<uint64_t>(offset))
@@ -3208,6 +3496,19 @@ static bool nmv2ArgDescTypeSizeAlign(MTLDataType dt,
         nmTex->_impl->sync_iosurface_for_bindless_if_dirty();
     }
     const uint64_t rid = [nmTex gpuResourceID]._impl;
+    if (nmv2IsWeatherProcess()) {
+        static std::atomic<uint32_t> sAeTex{0u};
+        const uint32_t n = sAeTex.fetch_add(1u);
+        if (rid == 0ULL || n < 30u) {
+            nmv2DiagLog("ARGENC_TEX #%u idx=%lu rid=%llu fmt=%u %ux%u mips=%u elen=%lu",
+                        n, (unsigned long)index, (unsigned long long)rid,
+                        nmTex->_impl ? nmTex->_impl->format() : 0u,
+                        nmTex->_impl ? nmTex->_impl->width() : 0u,
+                        nmTex->_impl ? nmTex->_impl->height() : 0u,
+                        nmTex->_impl ? nmTex->_impl->mipmap_level_count() : 0u,
+                        (unsigned long)_encodedLength);
+        }
+    }
     [self _writeHandle:rid expectedKind:NM_MALI_ARGBUF_TEXTURE atIndex:index];
 }
 
@@ -3839,6 +4140,26 @@ struct NMV2ReflectionObjectBuilder {
 - (NSArray<NSString *> *)externFunctionNames;
 @end
 
+@interface NMV2FunctionConstant : MTLFunctionConstant {
+@public
+    NSString *_fcName;
+    MTLDataType _fcType;
+    NSUInteger _fcIndex;
+    BOOL _fcRequired;
+}
+@end
+
+@implementation NMV2FunctionConstant
+- (NSString *)name { return _fcName ?: @""; }
+- (MTLDataType)type { return _fcType; }
+- (NSUInteger)index { return _fcIndex; }
+- (BOOL)required { return _fcRequired; }
+@end
+
+@interface NSObject (NMV2PrivateFunctionConstantInit)
+- (instancetype)initWithName:(NSString *)name type:(MTLDataType)type index:(NSUInteger)index required:(BOOL)required;
+@end
+
 @interface NMV2Function : NMV2Object {
 @public
     std::shared_ptr<NmMaliFunction> _impl;
@@ -3852,6 +4173,8 @@ struct NMV2ReflectionObjectBuilder {
     id _stitchReturnType;
     BOOL _hasAirReflectionArguments;
     NSArray<NMV2Argument *> *_airReflectionArguments;
+    BOOL _hasFunctionConstantsDictionary;
+    NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
 }
 - (NSString *)name;
 - (MTLFunctionType)functionType;
@@ -3889,7 +4212,58 @@ struct NMV2ReflectionObjectBuilder {
 - (MTLFunctionType)functionType { return _functionType; }
 - (NSArray *)vertexAttributes { return @[]; }
 - (NSArray *)stageInputAttributes { return @[]; }
-- (NSDictionary *)functionConstantsDictionary { return @{}; }
+- (NSDictionary *)functionConstantsDictionary {
+    @synchronized(self) {
+        if (_hasFunctionConstantsDictionary) return _functionConstantsDictionary ?: @{};
+        _hasFunctionConstantsDictionary = YES;
+        const NmMaliLibrary *libPtr = (_impl && _impl->library) ? _impl->library.get()
+            : ((_libraryObj && _libraryObj->_impl) ? _libraryObj->_impl.get() : nullptr);
+        const char *fnC = (_impl && !_impl->entry_name.empty()) ? _impl->entry_name.c_str()
+            : ((_sourceName && _sourceName.UTF8String) ? _sourceName.UTF8String : nullptr);
+        if (!libPtr || libPtr->raw_air_bytes.empty() || !fnC || fnC[0] == '\0') {
+            _functionConstantsDictionary = @{};
+            return _functionConstantsDictionary;
+        }
+        std::vector<NmMaliInspectedFuncConst> fcs;
+        std::string fcErr;
+        if (!nm_mali_inspect_function_constants(
+                libPtr->raw_air_bytes.data(), libPtr->raw_air_bytes.size(),
+                std::string(fnC), fcs, fcErr) || fcs.empty()) {
+            _functionConstantsDictionary = @{};
+            return _functionConstantsDictionary;
+        }
+        Class fcInternalCls = NSClassFromString(@"MTLFunctionConstantInternal");
+        Method fcInitM = fcInternalCls
+            ? class_getInstanceMethod(fcInternalCls, @selector(initWithName:type:index:required:))
+            : nullptr;
+        const char *fcInitEnc = fcInitM ? method_getTypeEncoding(fcInitM) : nullptr;
+        const BOOL useInternal = (fcInitEnc != nullptr && strcmp(fcInitEnc, "@44@0:8@16Q24Q32B40") == 0);
+        NSMutableDictionary<NSString *, MTLFunctionConstant *> *dict =
+            [NSMutableDictionary dictionaryWithCapacity:fcs.size()];
+        for (const auto &fc : fcs) {
+            if (fc.name.empty()) continue;
+            NSString *fcName = [NSString stringWithUTF8String:fc.name.c_str()];
+            if (!fcName) continue;
+            const MTLDataType dt = airFcTypeToMtlDataType(fc.air_type);
+            const NSUInteger idx = static_cast<NSUInteger>(fc.index);
+            const BOOL req = fc.required ? YES : NO;
+            MTLFunctionConstant *obj = nil;
+            if (useInternal) {
+                obj = [(id)[fcInternalCls alloc] initWithName:fcName type:dt index:idx required:req];
+            } else {
+                NMV2FunctionConstant *fb = [[NMV2FunctionConstant alloc] init];
+                fb->_fcName = [fcName copy];
+                fb->_fcType = dt;
+                fb->_fcIndex = idx;
+                fb->_fcRequired = req;
+                obj = fb;
+            }
+            if (obj) dict[fcName] = obj;
+        }
+        _functionConstantsDictionary = [dict copy];
+        return _functionConstantsDictionary;
+    }
+}
 - (MTLPatchType)patchType { return MTLPatchTypeNone; }
 - (NSInteger)patchControlPointCount { return 0; }
 - (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
@@ -3970,13 +4344,31 @@ struct NMV2ReflectionObjectBuilder {
     auto table = std::make_shared<NMV2ArgBufTable>();
     table->layouts = std::move(inspected.layouts);
     table->slots = std::move(inspected.slots);
-    return (id<MTLArgumentEncoder>)[NMV2ArgumentEncoder _encoderWithDevice:self.device
-                                                                     table:std::move(table)
-                                                               layoutIndex:0u];
+    NMV2ArgumentEncoder *enc = [NMV2ArgumentEncoder _encoderWithDevice:self.device
+                                                                 table:std::move(table)
+                                                           layoutIndex:0u];
+    if (nmv2IsWeatherProcess()) {
+        static std::atomic<uint32_t> sWFnAe{0u};
+        if (sWFnAe.fetch_add(1u) < 30u) {
+            nmv2DiagLog("W_ARGENC_FN fn=%.28s idx=%lu -> enc=%p elen=%lu",
+                        _impl->entry_name.c_str(), (unsigned long)bufferIndex,
+                        enc, enc ? (unsigned long)enc->_encodedLength : 0ul);
+        }
+    }
+    return (id<MTLArgumentEncoder>)enc;
 }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
                                                  reflection:(MTLAutoreleasedArgument *)reflection {
-    if (reflection) *reflection = nil;
+    if (reflection) {
+        *reflection = nil;
+        NSArray<NMV2Argument *> *args = [self _airReflectionArguments];
+        for (NMV2Argument *a in args) {
+            if (a.type == MTLArgumentTypeBuffer && a.index == bufferIndex) {
+                *reflection = a;
+                break;
+            }
+        }
+    }
     return [self newArgumentEncoderWithBufferIndex:bufferIndex];
 }
 - (NSUInteger)renderTargetArrayIndexType { return 0u; }
@@ -4486,16 +4878,28 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
                                     (usage & MTLResourceUsageRead) != 0,
                                     (usage & MTLResourceUsageWrite) != 0);
     } else if ([resource isKindOfClass:[NMV2Buffer class]]) {
-        _impl->use_resource_buffer(((NMV2Buffer *)resource)->_impl);
+        _impl->use_resource_buffer(((NMV2Buffer *)resource)->_impl, (usage & MTLResourceUsageWrite) != 0);
     }
 }
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
     if (!resources) return;
     for (NSUInteger i = 0u; i < count; ++i) [self useResource:resources[i] usage:usage];
 }
-- (void)useHeap:(id)heap { (void)heap; }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
-- (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; }
+- (void)useHeap:(id)heap {
+    if (_impl && [heap isKindOfClass:[NMV2Heap class]]) _impl->use_heap(((NMV2Heap *)heap)->_impl);
+}
+- (void)useHeaps:(const id *)heaps count:(NSUInteger)count {
+    if (!heaps) return;
+    for (NSUInteger i = 0u; i < count; ++i) [self useHeap:heaps[i]];
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    (void)scope;
+    if (_impl) _impl->memory_barrier();
+}
+- (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count {
+    (void)resources; (void)count;
+    if (_impl) _impl->memory_barrier();
+}
 - (void)updateFence:(id)fence {
     if (_impl && [fence isKindOfClass:[NMV2Fence class]]) _impl->update_fence(((NMV2Fence *)fence)->_impl);
 }
@@ -4557,6 +4961,14 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
     bool _cullBack;
     bool _frontCW;
     float _alphaTestRef;
+    NMV2RenderPipelineState *_dbgPso;
+    NMV2Buffer *_dbgFsBuf[16];
+    NSUInteger _dbgFsOff[16];
+    bool _dbgFsIsInline[16];
+    NMV2Buffer *_dbgVsBuf[16];
+    NSUInteger _dbgVsOff[16];
+    uint8_t _dbgFsInl2[176];
+    uint32_t _dbgFsInl2Len;
 }
 - (void)setRenderPipelineState:(id)pipelineState;
 - (void)setDepthStencilState:(id)depthStencilState;
@@ -4641,6 +5053,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
 }
 - (void)setRenderPipelineState:(id)pipelineState {
     if (_impl && [pipelineState isKindOfClass:[NMV2RenderPipelineState class]]) {
+        _dbgPso = (NMV2RenderPipelineState *)pipelineState;
         _impl->set_pipeline(((NMV2RenderPipelineState *)pipelineState)->_impl);
     }
 }
@@ -4696,6 +5109,10 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
 }
 - (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (!_impl) return;
+    if (nmv2IsWeatherProcess() && index < 16u) {
+        _dbgVsBuf[index] = [buffer isKindOfClass:[NMV2Buffer class]] ? (NMV2Buffer *)buffer : nil;
+        _dbgVsOff[index] = offset;
+    }
     if ([buffer isKindOfClass:[NMV2Buffer class]]) {
         _impl->set_vertex_buffer(((NMV2Buffer *)buffer)->_impl, offset, static_cast<uint32_t>(index));
     } else if (!buffer) {
@@ -4703,6 +5120,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
     }
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (nmv2IsWeatherProcess() && index < 16u) _dbgVsOff[index] = offset;
     if (_impl) _impl->set_vertex_buffer_offset(offset, static_cast<uint32_t>(index));
 }
 - (void)setVertexBuffers:(const id *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
@@ -4764,6 +5182,11 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
 }
 - (void)setFragmentBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (!_impl) return;
+    if (nmv2IsWeatherProcess() && index < 16u) {
+        _dbgFsBuf[index] = [buffer isKindOfClass:[NMV2Buffer class]] ? (NMV2Buffer *)buffer : nil;
+        _dbgFsOff[index] = offset;
+        _dbgFsIsInline[index] = false;
+    }
     if ([buffer isKindOfClass:[NMV2Buffer class]]) {
         _impl->set_fragment_buffer(((NMV2Buffer *)buffer)->_impl, offset, static_cast<uint32_t>(index));
     } else if (!buffer) {
@@ -4771,6 +5194,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
     }
 }
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (nmv2IsWeatherProcess() && index < 16u) _dbgFsOff[index] = offset;
     if (_impl) _impl->set_fragment_buffer_offset(offset, static_cast<uint32_t>(index));
 }
 - (void)setFragmentBuffers:(const id *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
@@ -4780,6 +5204,15 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
     }
 }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (nmv2IsWeatherProcess() && index < 16u) {
+        _dbgFsBuf[index] = nil;
+        _dbgFsOff[index] = 0u;
+        _dbgFsIsInline[index] = true;
+        if (index == 2u && bytes && length > 0u) {
+            _dbgFsInl2Len = static_cast<uint32_t>(std::min<NSUInteger>(length, sizeof(_dbgFsInl2)));
+            memcpy(_dbgFsInl2, bytes, _dbgFsInl2Len);
+        }
+    }
     if (_impl && bytes && length > 0u) {
         _impl->set_fragment_bytes(bytes, static_cast<uint64_t>(length), static_cast<uint32_t>(index));
     }
@@ -4924,7 +5357,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
                                     (usage & MTLResourceUsageRead) != 0,
                                     (usage & MTLResourceUsageWrite) != 0);
     } else if ([resource isKindOfClass:[NMV2Buffer class]]) {
-        _impl->use_resource_buffer(((NMV2Buffer *)resource)->_impl);
+        _impl->use_resource_buffer(((NMV2Buffer *)resource)->_impl, (usage & MTLResourceUsageWrite) != 0);
     }
 }
 - (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
@@ -4939,13 +5372,28 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
     (void)stages;
     [self useResources:resources count:count usage:usage];
 }
-- (void)useHeap:(id)heap { (void)heap; }
-- (void)useHeap:(id)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }
+- (void)useHeap:(id)heap {
+    if (_impl && [heap isKindOfClass:[NMV2Heap class]]) _impl->use_heap(((NMV2Heap *)heap)->_impl);
+}
+- (void)useHeap:(id)heap stages:(MTLRenderStages)stages {
+    (void)stages;
+    [self useHeap:heap];
+}
+- (void)useHeaps:(const id *)heaps count:(NSUInteger)count {
+    if (!heaps) return;
+    for (NSUInteger i = 0u; i < count; ++i) [self useHeap:heaps[i]];
+}
+- (void)useHeaps:(const id *)heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {
+    (void)stages;
+    [self useHeaps:heaps count:count];
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
     (void)scope; (void)after; (void)before;
+    if (_impl) _impl->memory_barrier();
 }
 - (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
     (void)resources; (void)count; (void)after; (void)before;
+    if (_impl) _impl->memory_barrier();
 }
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages {
     (void)stages;
@@ -4955,6 +5403,75 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
     (void)stages;
     if (_impl && [fence isKindOfClass:[NMV2Fence class]]) _impl->wait_for_fence(((NMV2Fence *)fence)->_impl);
 }
+- (void)_dbgLogWeatherDraw:(const char *)kind prim:(MTLPrimitiveType)prim vc:(NSUInteger)vc ic:(NSUInteger)ic indBuf:(id)indBuf indOff:(NSUInteger)indOff {
+    if (!nmv2IsWeatherProcess() || !_dbgPso || !_dbgPso->_fragmentFunction) return;
+    const char *fsn = ([_dbgPso->_fragmentFunction name].UTF8String) ?: "";
+    const bool isPart = (strstr(fsn, "particle") != nullptr);
+    const bool is227 = (strstr(fsn, "shader_227") != nullptr);
+    if (!isPart && !is227) return;
+    static std::atomic<uint32_t> sWDraw{0u};
+    const uint32_t dn = sWDraw.fetch_add(1u);
+    if (dn >= 28u) return;
+    const uint8_t *p2 = nullptr;
+    size_t len2 = 0u;
+    if (_dbgFsIsInline[2]) {
+        p2 = _dbgFsInl2;
+        len2 = _dbgFsInl2Len;
+    } else if (_dbgFsBuf[2] && _dbgFsBuf[2]->_impl && _dbgFsBuf[2]->_impl->contents()) {
+        const size_t blen = _dbgFsBuf[2]->_impl->length();
+        if (_dbgFsOff[2] < blen) {
+            p2 = static_cast<const uint8_t *>(_dbgFsBuf[2]->_impl->contents()) + _dbgFsOff[2];
+            len2 = blen - _dbgFsOff[2];
+        }
+    }
+    auto rd64 = [&](size_t off) -> unsigned long long {
+        if (!p2 || off + 8u > len2) return 0ULL;
+        uint64_t v = 0; memcpy(&v, p2 + off, 8); return (unsigned long long)v;
+    };
+    auto rdf = [&](size_t off) -> float {
+        if (!p2 || off + 4u > len2) return -999.f;
+        float v = 0; memcpy(&v, p2 + off, 4); return v;
+    };
+    float fadeOp = -999.f;
+    if (_dbgFsBuf[12] && _dbgFsBuf[12]->_impl && _dbgFsBuf[12]->_impl->contents() &&
+        _dbgFsOff[12] + 8u <= _dbgFsBuf[12]->_impl->length()) {
+        memcpy(&fadeOp, static_cast<const uint8_t *>(_dbgFsBuf[12]->_impl->contents()) + _dbgFsOff[12] + 4u, 4u);
+    }
+    unsigned long long lightsVa = 0ULL;
+    if (_dbgFsBuf[0] && _dbgFsBuf[0]->_impl && _dbgFsBuf[0]->_impl->contents() &&
+        _dbgFsOff[0] + 24u <= _dbgFsBuf[0]->_impl->length()) {
+        uint64_t lv = 0; memcpy(&lv, static_cast<const uint8_t *>(_dbgFsBuf[0]->_impl->contents()) + _dbgFsOff[0] + 16u, 8u);
+        lightsVa = (unsigned long long)lv;
+    }
+    uint32_t iw[5] = {0,0,0,0,0};
+    if (indBuf && [indBuf isKindOfClass:[NMV2Buffer class]]) {
+        auto ib = ((NMV2Buffer *)indBuf)->_impl;
+        if (ib && ib->contents() && indOff + 16u <= ib->length()) {
+            memcpy(iw, static_cast<const uint8_t *>(ib->contents()) + indOff, std::min<size_t>(20u, ib->length() - indOff));
+        }
+    }
+    if (isPart) {
+        uint32_t fsMask = 0u, vsMask = 0u;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (_dbgFsBuf[i] || _dbgFsIsInline[i]) fsMask |= (1u << i);
+            if (_dbgVsBuf[i]) vsMask |= (1u << i);
+        }
+        const int b2Has = (_dbgFsBuf[2] && _dbgFsBuf[2]->_impl) ? 1 : 0;
+        const int b2Cpu = (b2Has && _dbgFsBuf[2]->_impl->contents()) ? 1 : 0;
+        const unsigned long b2RawLen = b2Has ? (unsigned long)_dbgFsBuf[2]->_impl->length() : 0ul;
+        const int vb2Has = (_dbgVsBuf[2] && _dbgVsBuf[2]->_impl) ? 1 : 0;
+        const int vb2Cpu = (vb2Has && _dbgVsBuf[2]->_impl->contents()) ? 1 : 0;
+        nmv2DiagLog("W_DRAW #%u %s prim=%lu vc=%lu ic=%lu fm=0x%x vm=0x%x b2(h=%d c=%d rl=%lu off=%lu inl=%d l=%zu) vb2(h=%d c=%d) smp=%llu tex=%llu pos=%llu neg=%llu lva=0x%llx",
+                    dn, kind, (unsigned long)prim, (unsigned long)vc, (unsigned long)ic,
+                    fsMask, vsMask, b2Has, b2Cpu, b2RawLen, (unsigned long)_dbgFsOff[2],
+                    _dbgFsIsInline[2] ? 1 : 0, len2, vb2Has, vb2Cpu,
+                    rd64(144), rd64(152), rd64(160), rd64(168), lightsVa);
+    } else {
+        nmv2DiagLog("W_DRAW #%u %s fs=shader_227 prim=%lu vc=%lu ic=%lu b2(inl=%d len=%zu) tex32=%llu f0=%.2f f4=%.2f",
+                    dn, kind, (unsigned long)prim, (unsigned long)vc, (unsigned long)ic,
+                    _dbgFsIsInline[2] ? 1 : 0, len2, rd64(32), rdf(0), rdf(4));
+    }
+}
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount {
     [self drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:1 baseInstance:0];
 }
@@ -4963,6 +5480,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
     if (_impl) {
+        [self _dbgLogWeatherDraw:"DP" prim:primitiveType vc:vertexCount ic:instanceCount indBuf:nil indOff:0];
         const uint64_t et0 = nmv2NowUs();
         _impl->draw_primitives(mtlPrimitiveToCsf(primitiveType),
                                static_cast<uint32_t>(vertexStart),
@@ -4974,6 +5492,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (_impl && [indirectBuffer isKindOfClass:[NMV2Buffer class]]) {
+        [self _dbgLogWeatherDraw:"DPI" prim:primitiveType vc:0 ic:0 indBuf:indirectBuffer indOff:indirectBufferOffset];
         const uint64_t et0 = nmv2NowUs();
         _impl->draw_primitives_indirect(mtlPrimitiveToCsf(primitiveType),
                                         ((NMV2Buffer *)indirectBuffer)->_impl,
@@ -4989,6 +5508,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
     if (_impl && [indexBuffer isKindOfClass:[NMV2Buffer class]]) {
+        [self _dbgLogWeatherDraw:"DIP" prim:primitiveType vc:indexCount ic:instanceCount indBuf:nil indOff:0];
         const uint64_t et0 = nmv2NowUs();
         _impl->draw_indexed_primitives(
             mtlPrimitiveToCsf(primitiveType),
@@ -5004,6 +5524,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     if (_impl && [indexBuffer isKindOfClass:[NMV2Buffer class]] && [indirectBuffer isKindOfClass:[NMV2Buffer class]]) {
+        [self _dbgLogWeatherDraw:"DIPI" prim:primitiveType vc:0 ic:0 indBuf:indirectBuffer indOff:indirectBufferOffset];
         const uint64_t et0 = nmv2NowUs();
         _impl->draw_indexed_primitives_indirect(
             mtlPrimitiveToCsf(primitiveType),
@@ -5124,6 +5645,11 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
                                       ((NMV2Buffer *)destinationBuffer)->_impl, destinationOffset, size);
     }
 }
+#if TARGET_OS_OSX
+static bool nmv2DiagWatchedApp();
+static void nmv2DiagLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#endif
+
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value {
     if (_impl && [buffer isKindOfClass:[NMV2Buffer class]]) {
         (void)_impl->fill_buffer(((NMV2Buffer *)buffer)->_impl, range.location, range.length, value);
@@ -5133,17 +5659,36 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
     [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage sourceSize:sourceSize toTexture:destinationTexture destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin options:MTLBlitOptionNone];
 }
 - (void)copyFromBuffer:(id)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options {
-    (void)sourceBytesPerImage;
     if (_impl && [sourceBuffer isKindOfClass:[NMV2Buffer class]] && [destinationTexture isKindOfClass:[NMV2Texture class]]) {
-        (void)_impl->copy_from_buffer_to_texture(
-            ((NMV2Buffer *)sourceBuffer)->_impl, sourceOffset,
-            static_cast<uint32_t>(sourceBytesPerRow),
-            ((NMV2Texture *)destinationTexture)->_impl,
-            static_cast<uint32_t>(destinationOrigin.x), static_cast<uint32_t>(destinationOrigin.y),
-            static_cast<uint32_t>(sourceSize.width), static_cast<uint32_t>(sourceSize.height),
-            mtlBlitOptionToAspect(options),
-            static_cast<uint32_t>(destinationLevel),
-            static_cast<uint32_t>(destinationSlice));
+        auto sb = ((NMV2Buffer *)sourceBuffer)->_impl;
+        auto dt = ((NMV2Texture *)destinationTexture)->_impl;
+        const NSUInteger depth = sourceSize.depth > 0u ? sourceSize.depth : 1u;
+        const NmBlitAspect aspect = mtlBlitOptionToAspect(options);
+        for (NSUInteger z = 0u; z < depth; ++z) {
+            const uint64_t off = static_cast<uint64_t>(sourceOffset) + static_cast<uint64_t>(z) * static_cast<uint64_t>(sourceBytesPerImage);
+            const bool ok = _impl->copy_from_buffer_to_texture(
+                sb, off,
+                static_cast<uint32_t>(sourceBytesPerRow),
+                dt,
+                static_cast<uint32_t>(destinationOrigin.x), static_cast<uint32_t>(destinationOrigin.y),
+                static_cast<uint32_t>(sourceSize.width), static_cast<uint32_t>(sourceSize.height),
+                aspect,
+                static_cast<uint32_t>(destinationLevel),
+                static_cast<uint32_t>(destinationSlice + z));
+#if TARGET_OS_OSX
+            if (nmv2DiagWatchedApp() && dt && (dt->is_compressed() || !ok)) {
+                static std::atomic<uint32_t> sB2tDiag{0u};
+                if (sB2tDiag.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+                    nmv2DiagLog("B2T fmt=%u comp=%d %lux%lu bpr=%lu off=%llu lv=%lu sl=%lu -> ok=%d",
+                                dt->format(), dt->is_compressed() ? 1 : 0,
+                                (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
+                                (unsigned long)sourceBytesPerRow, (unsigned long long)off,
+                                (unsigned long)destinationLevel, (unsigned long)(destinationSlice + z),
+                                ok ? 1 : 0);
+                }
+            }
+#endif
+        }
     }
 }
 - (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id)destinationBuffer destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
@@ -5336,6 +5881,7 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
 - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
+- (void)__waitUntilCompletedAsync:(void (^)(id<MTLCommandBuffer>))block;
 @end
 
 @implementation NMV2CommandBuffer
@@ -5487,6 +6033,29 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
     enc.device = self.device;
     enc->_cmdBuf = self;
     enc->_impl = _impl->new_render_encoder(pass);
+#if TARGET_OS_OSX
+    if (nmv2DiagWatchedApp()) {
+        static std::atomic<uint32_t> sDiagRp{0u};
+        const uint32_t rn = sDiagRp.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (rn <= 16u) {
+            MTLRenderPassColorAttachmentDescriptor *ca0 = rpd.colorAttachments[0];
+            id<MTLTexture> c0t = ca0 ? ca0.texture : nil;
+            id<MTLTexture> dt = rpd.depthAttachment ? rpd.depthAttachment.texture : nil;
+            id<MTLTexture> st = rpd.stencilAttachment ? rpd.stencilAttachment.texture : nil;
+            nmv2DiagLog("RP #%u rt=%zu c0=f%lu(%lux%lu sc=%lu ld=%lu st=%lu res=%d) d=f%lu s=f%lu",
+                        rn, pass.colors.size(),
+                        (unsigned long)(c0t ? c0t.pixelFormat : 0),
+                        (unsigned long)(c0t ? c0t.width : pass.default_width),
+                        (unsigned long)(c0t ? c0t.height : pass.default_height),
+                        (unsigned long)(c0t ? c0t.sampleCount : 0),
+                        (unsigned long)(ca0 ? ca0.loadAction : 0),
+                        (unsigned long)(ca0 ? ca0.storeAction : 0),
+                        (ca0 && ca0.resolveTexture) ? 1 : 0,
+                        (unsigned long)(dt ? dt.pixelFormat : 0),
+                        (unsigned long)(st ? st.pixelFormat : 0));
+        }
+    }
+#endif
     if (isBackboarddProcess() && gDiagLink.port != 0u) {
         static std::atomic<uint32_t> sBbEnc{0u};
         const uint32_t en = sBbEnc.fetch_add(1u) + 1u;
@@ -5747,6 +6316,14 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
         _impl->wait_until_completed();
         gProfWaitUs.fetch_add(nmv2NowUs() - wt0, std::memory_order_relaxed);
     }
+}
+- (void)__waitUntilCompletedAsync:(void (^)(id<MTLCommandBuffer>))block {
+    if (!block) return;
+    if (!_impl) {
+        block((id<MTLCommandBuffer>)self);
+        return;
+    }
+    [self addCompletedHandler:block];
 }
 @end
 
@@ -6221,15 +6798,17 @@ static char sNmv2MemoryReleaseKey;
     const bool isCompositor = isBackboarddProcess();
     const bool isHeavyApp = !isCompositor && isHeavyGpuAppProcess();
     if (isCompositor) {
-        backend->configure_memory_budget(2u * 1024u * 1024u, 8u, 16u,
+        backend->configure_memory_budget(2u * 1024u * 1024u, 8u, 24u,
                                          32ULL << 20, 64u,
                                          192ULL << 20, 12u);
     } else if (isHeavyApp) {
-        backend->configure_memory_budget(2u * 1024u * 1024u, 4u, 16u,
+        const char *prog = getprogname();
+        const uint32_t initChunks = (prog && strcmp(prog, "Maps") == 0) ? 6u : 4u;
+        backend->configure_memory_budget(2u * 1024u * 1024u, initChunks, 32u,
                                          16ULL << 20, 32u,
                                          64ULL << 20, 4u);
     } else {
-        backend->configure_memory_budget(1u * 1024u * 1024u, 2u, 8u,
+        backend->configure_memory_budget(2u * 1024u * 1024u, 2u, 16u,
                                          8ULL << 20, 24u,
                                          32ULL << 20, 2u);
     }
@@ -6252,6 +6831,7 @@ static char sNmv2MemoryReleaseKey;
     std::string cacheDir = resolveCacheDir(sharedCache);
     nmv2ConfigureCodeGenCache(cacheDir, resolveBackboarddSyscacheDir(), sharedCache);
     _dev = std::make_shared<NmMaliDevice>(_backend, std::move(cacheDir));
+    _dev->set_compositor_process(isCompositor);
     /* Boot 84: Immortalis-G925 MC16 has sparse shader_present=0x5770677 (16 physical cores across
      * core_id_range=27). macOS 27.3 Liquid Glass / wallpaper / blur shaders with thr=12448 request
      * 27 * 32 MiB = 864 MiB VA, which missed the prior 512 MiB cap on EVERY frame (stalling
@@ -6517,6 +7097,44 @@ static char sNmv2MemoryReleaseKey;
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
     return (id<MTLArgumentEncoder>)[NMV2ArgumentEncoder _encoderWithDevice:self descriptors:arguments];
 }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)bufferBinding {
+    if (!bufferBinding) return nil;
+    MTLStructType *st = nil;
+    if ([bufferBinding respondsToSelector:@selector(bufferStructType)]) {
+        st = [bufferBinding bufferStructType];
+    }
+    if (!st && [bufferBinding respondsToSelector:@selector(bufferPointerType)]) {
+        MTLPointerType *pt = [bufferBinding bufferPointerType];
+        if (pt) st = [pt elementStructType];
+    }
+    if (!st) return nil;
+    const uint32_t dsz = [bufferBinding respondsToSelector:@selector(bufferDataSize)]
+        ? static_cast<uint32_t>([bufferBinding bufferDataSize]) : 0u;
+    const uint32_t dal = [bufferBinding respondsToSelector:@selector(bufferAlignment)]
+        ? static_cast<uint32_t>([bufferBinding bufferAlignment]) : 1u;
+    NMV2ArgumentEncoder *enc = [NMV2ArgumentEncoder _encoderWithDevice:self
+                                                            structType:st
+                                                              dataSize:dsz
+                                                             alignment:dal];
+    if (nmv2IsWeatherProcess()) {
+        static std::atomic<uint32_t> sWBb{0u};
+        if (sWBb.fetch_add(1u) < 24u) {
+            const char *bn = [bufferBinding respondsToSelector:@selector(name)]
+                ? ([[bufferBinding name] UTF8String] ?: "?") : "?";
+            nmv2DiagLog("W_ARGENC_BB name=%.28s sz=%u al=%u -> enc=%p elen=%lu slots=%zu",
+                        bn, dsz, dal, enc,
+                        enc ? (unsigned long)enc->_encodedLength : 0ul,
+                        enc ? enc->_slotMap.size() : 0ul);
+        }
+    }
+    return (id<MTLArgumentEncoder>)enc;
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithStructType:(MTLStructType *)structType {
+    return (id<MTLArgumentEncoder>)[NMV2ArgumentEncoder _encoderWithDevice:self
+                                                                structType:structType
+                                                                  dataSize:0u
+                                                                 alignment:1u];
+}
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
@@ -6636,6 +7254,260 @@ static bool nmv2IsCallerInAppleMetalOpenGLRenderer(void *retAddr) {
     return (foundLo != 0u && addr >= foundLo && addr < foundHi);
 }
 
+/* iter19 Innovation 5B: Lock-free dyld __TEXT range table for Apple MPS / MPSGraph / CoreML /
+ * Espresso / BNNS / MLCompute frameworks (strictly excluding RenderBox & QuartzCore).
+ * Shared by supportsFamily:Apple7 and caller-aware compute PSO compilation so ML/MPS kernels
+ * unlock Valhall HW MMUL + Apple7 while WindowServer/QuartzCore/RenderBox stay native 16-lane. */
+static bool nmv2IsCallerInMpsOrMlFramework(void *retAddr) {
+    if (!retAddr) return false;
+    static constexpr size_t kMaxMpsRanges = 32u;
+    static std::atomic<uintptr_t> gMpsStarts[kMaxMpsRanges];
+    static std::atomic<uintptr_t> gMpsEnds[kMaxMpsRanges];
+    static std::atomic<uint32_t> gMpsCount{0u};
+    static dispatch_once_t sMpsOnce;
+    dispatch_once(&sMpsOnce, ^{
+        _dyld_register_func_for_add_image([](const struct mach_header *imh, intptr_t islide) {
+            if (!imh || imh->magic != MH_MAGIC_64) return;
+            const auto *mh64 = reinterpret_cast<const struct mach_header_64 *>(imh);
+            const uint8_t *cp = reinterpret_cast<const uint8_t *>(mh64) + sizeof(struct mach_header_64);
+            bool isMlFw = false;
+            uintptr_t lo = 0u, hi = 0u;
+            for (uint32_t i = 0u; i < mh64->ncmds; ++i) {
+                const auto *lc = reinterpret_cast<const struct load_command *>(cp);
+                if (lc->cmdsize < sizeof(struct load_command)) break;
+                if (lc->cmd == LC_ID_DYLIB && lc->cmdsize >= sizeof(struct dylib_command)) {
+                    const auto *dc = reinterpret_cast<const struct dylib_command *>(cp);
+                    if (dc->dylib.name.offset < lc->cmdsize) {
+                        const char *idn = reinterpret_cast<const char *>(cp) + dc->dylib.name.offset;
+                        if (strstr(idn, "/MetalPerformanceShaders") != nullptr ||
+                            strstr(idn, "/MPSGraph.framework/") != nullptr ||
+                            strstr(idn, "/MPSCore.framework/") != nullptr ||
+                            strstr(idn, "/MPSMatrix.framework/") != nullptr ||
+                            strstr(idn, "/MPSNeuralNetwork.framework/") != nullptr ||
+                            strstr(idn, "/MPSNDArray.framework/") != nullptr ||
+                            strstr(idn, "/MPSImage.framework/") != nullptr ||
+                            strstr(idn, "/CoreML.framework/") != nullptr ||
+                            strstr(idn, "/Espresso.framework/") != nullptr ||
+                            strstr(idn, "/libBNNS") != nullptr ||
+                            strstr(idn, "/MLCompute.framework/") != nullptr) {
+                            isMlFw = true;
+                        }
+                    }
+                } else if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                    const auto *seg = reinterpret_cast<const struct segment_command_64 *>(cp);
+                    if (strncmp(seg->segname, "__TEXT", 16) == 0 && seg->vmsize > 0u) {
+                        lo = static_cast<uintptr_t>(static_cast<intptr_t>(seg->vmaddr) + islide);
+                        hi = lo + static_cast<uintptr_t>(seg->vmsize);
+                    }
+                }
+                cp += lc->cmdsize;
+            }
+            if (isMlFw && lo != 0u && hi > lo) {
+                const uint32_t idx = gMpsCount.fetch_add(1u, std::memory_order_acq_rel);
+                if (idx < kMaxMpsRanges) {
+                    gMpsEnds[idx].store(hi, std::memory_order_relaxed);
+                    gMpsStarts[idx].store(lo, std::memory_order_release);
+                }
+            }
+        });
+    });
+#if defined(__has_feature) && (__has_feature(ptrauth_returns) || __has_feature(ptrauth_calls))
+    const uintptr_t pc = reinterpret_cast<uintptr_t>(ptrauth_strip(retAddr, ptrauth_key_return_address));
+#else
+    const uintptr_t pc = reinterpret_cast<uintptr_t>(retAddr);
+#endif
+    const uint32_t n = std::min<uint32_t>(gMpsCount.load(std::memory_order_acquire),
+                                          static_cast<uint32_t>(kMaxMpsRanges));
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uintptr_t mlo = gMpsStarts[i].load(std::memory_order_acquire);
+        if (mlo != 0u && pc >= mlo && pc < gMpsEnds[i].load(std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Lock-free dyld __TEXT range table for macOS desktop compositor/imaging frameworks that MUST
+ * stay on the proven Mac1/Mac2/Common1..3 envelope (never seeing Apple1..3 tile/MPS paths).
+ * All other non-WindowServer frameworks (VFX, WeatherUI, VectorKit, Metal ASTC checks, games)
+ * receive Apple1..3 so hardware ASTC (0x93b0 etc.) and Apple1..3 features work natively. */
+static bool nmv2IsCallerInDesktopNonApple13Framework(void *retAddr) {
+    if (!retAddr) return false;
+    static constexpr size_t kMaxExclRanges = 16u;
+    static std::atomic<uintptr_t> gExclStarts[kMaxExclRanges];
+    static std::atomic<uintptr_t> gExclEnds[kMaxExclRanges];
+    static std::atomic<uint32_t> gExclCount{0u};
+    static dispatch_once_t sExclOnce;
+    dispatch_once(&sExclOnce, ^{
+        _dyld_register_func_for_add_image([](const struct mach_header *imh, intptr_t islide) {
+            if (!imh || imh->magic != MH_MAGIC_64) return;
+            const auto *mh64 = reinterpret_cast<const struct mach_header_64 *>(imh);
+            const uint8_t *cp = reinterpret_cast<const uint8_t *>(mh64) + sizeof(struct mach_header_64);
+            bool isExcl = false;
+            uintptr_t lo = 0u, hi = 0u;
+            for (uint32_t i = 0u; i < mh64->ncmds; ++i) {
+                const auto *lc = reinterpret_cast<const struct load_command *>(cp);
+                if (lc->cmdsize < sizeof(struct load_command)) break;
+                if (lc->cmd == LC_ID_DYLIB && lc->cmdsize >= sizeof(struct dylib_command)) {
+                    const auto *dc = reinterpret_cast<const struct dylib_command *>(cp);
+                    if (dc->dylib.name.offset < lc->cmdsize) {
+                        const char *idn = reinterpret_cast<const char *>(cp) + dc->dylib.name.offset;
+                        if (strstr(idn, "/QuartzCore.framework/") != nullptr ||
+                            strstr(idn, "/RenderBox.framework/") != nullptr ||
+                            strstr(idn, "/CoreImage.framework/") != nullptr ||
+                            strstr(idn, "/SkyLight.framework/") != nullptr ||
+                            strstr(idn, "/Electron Framework.framework/") != nullptr ||
+                            strstr(idn, "/Microsoft Edge Framework.framework/") != nullptr ||
+                            strstr(idn, "/Google Chrome Framework.framework/") != nullptr ||
+                            strstr(idn, "/Chromium Framework.framework/") != nullptr ||
+                            strstr(idn, "/Chromium Embedded Framework.framework/") != nullptr) {
+                            isExcl = true;
+                        }
+                    }
+                } else if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                    const auto *seg = reinterpret_cast<const struct segment_command_64 *>(cp);
+                    if (strncmp(seg->segname, "__TEXT", 16) == 0 && seg->vmsize > 0u) {
+                        lo = static_cast<uintptr_t>(static_cast<intptr_t>(seg->vmaddr) + islide);
+                        hi = lo + static_cast<uintptr_t>(seg->vmsize);
+                    }
+                }
+                cp += lc->cmdsize;
+            }
+            if (isExcl && lo != 0u && hi > lo) {
+                const uint32_t idx = gExclCount.fetch_add(1u, std::memory_order_acq_rel);
+                if (idx < kMaxExclRanges) {
+                    gExclEnds[idx].store(hi, std::memory_order_relaxed);
+                    gExclStarts[idx].store(lo, std::memory_order_release);
+                }
+            }
+        });
+    });
+#if defined(__has_feature) && (__has_feature(ptrauth_returns) || __has_feature(ptrauth_calls))
+    const uintptr_t pc = reinterpret_cast<uintptr_t>(ptrauth_strip(retAddr, ptrauth_key_return_address));
+#else
+    const uintptr_t pc = reinterpret_cast<uintptr_t>(retAddr);
+#endif
+    const uint32_t n = std::min<uint32_t>(gExclCount.load(std::memory_order_acquire),
+                                          static_cast<uint32_t>(kMaxExclRanges));
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uintptr_t elo = gExclStarts[i].load(std::memory_order_acquire);
+        if (elo != 0u && pc >= elo && pc < gExclEnds[i].load(std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool nmv2MacosApple13Enabled() {
+    static int sEn = -1;
+    if (__builtin_expect(sEn < 0, 0)) {
+        const char *env = getenv("NM_MALI_DISABLE_APPLE13");
+        if (env && env[0] == '1') {
+            sEn = 0;
+        } else {
+            char bargs[1024];
+            const bool haveArgs = readKernelBootArgs(bargs, sizeof(bargs));
+            sEn = (haveArgs && scanBootArgToken(bargs, "mali-apple13=0")) ? 0 : 1;
+        }
+    }
+    return sEn == 1;
+}
+
+/* Lightweight sandbox-safe diagnostic logger strictly for Maps / Weather (or NM_MALI_V2_DIAG=1).
+ * Zero overhead for WindowServer / Safari / all other apps. */
+static bool nmv2DiagWatchedApp() {
+    static int sWatched = -1;
+    if (__builtin_expect(sWatched < 0, 0)) {
+        const char *env = getenv("NM_MALI_V2_DIAG");
+        sWatched = (env && env[0] == '1') ? 1 : 0;
+    }
+    return sWatched == 1;
+}
+
+static bool nmv2IsCallerInFlutterMacOS(void *retAddr) {
+    if (!retAddr) return false;
+#if __has_feature(ptrauth_calls)
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptrauth_strip(retAddr, ptrauth_key_return_address));
+#else
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(retAddr);
+#endif
+    static std::atomic<uintptr_t> sFlTextLo{0u};
+    static std::atomic<uintptr_t> sFlTextHi{0u};
+    static std::atomic<uint32_t> sFlCheckedImageCount{0u};
+
+    const uintptr_t lo = sFlTextLo.load(std::memory_order_acquire);
+    const uintptr_t hi = sFlTextHi.load(std::memory_order_relaxed);
+    if (__builtin_expect(lo != 0u && addr >= lo && addr < hi, 0)) {
+        return true;
+    }
+    const uint32_t imgCount = _dyld_image_count();
+    if (__builtin_expect(imgCount == sFlCheckedImageCount.load(std::memory_order_acquire), 1)) {
+        return false;
+    }
+    uintptr_t foundLo = 0u, foundHi = 0u;
+    for (uint32_t i = 0u; i < imgCount; ++i) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "FlutterMacOS") != nullptr) {
+            const auto *hdr = reinterpret_cast<const struct mach_header_64 *>(_dyld_get_image_header(i));
+            if (hdr) {
+                unsigned long sz = 0;
+                uint8_t *seg = getsegmentdata(hdr, "__TEXT", &sz);
+                if (seg && sz > 0) {
+                    foundLo = reinterpret_cast<uintptr_t>(seg);
+                    foundHi = foundLo + static_cast<uintptr_t>(sz);
+                }
+            }
+            break;
+        }
+    }
+    if (foundLo != 0u) {
+        sFlTextHi.store(foundHi, std::memory_order_relaxed);
+        sFlTextLo.store(foundLo, std::memory_order_release);
+    }
+    sFlCheckedImageCount.store(imgCount, std::memory_order_release);
+    return (foundLo != 0u && addr >= foundLo && addr < foundHi);
+}
+
+static void nmv2DiagLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void nmv2DiagLog(const char *fmt, ...) {
+    static std::atomic<uint32_t> sBudget{0u};
+    if (sBudget.fetch_add(1u, std::memory_order_relaxed) >= 160u) return;
+    char buf[320];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    os_log(OS_LOG_DEFAULT, "[NMM_DIAG] %{public}s", buf);
+}
+
+static void nmv2DiagLogFamily(NSInteger fam, void *retAddr, BOOL sup) {
+    if (!nmv2DiagWatchedApp()) return;
+    static std::atomic<uint64_t> sSeen[32]{};
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(fam)) << 1u) | (sup ? 1ull : 0ull) | (1ull << 63);
+    for (size_t i = 0u; i < 32u; ++i) {
+        uint64_t cur = sSeen[i].load(std::memory_order_relaxed);
+        if (cur == key) return;
+        if (cur == 0ull) {
+            if (sSeen[i].compare_exchange_strong(cur, key, std::memory_order_acq_rel)) {
+                Dl_info dli{};
+                const char *img = "?";
+#if defined(__has_feature) && (__has_feature(ptrauth_returns) || __has_feature(ptrauth_calls))
+                void *stripped = retAddr ? ptrauth_strip(retAddr, ptrauth_key_return_address) : nullptr;
+#else
+                void *stripped = retAddr;
+#endif
+                if (stripped && dladdr(stripped, &dli) && dli.dli_fname) {
+                    const char *sl = strrchr(dli.dli_fname, '/');
+                    img = sl ? (sl + 1) : dli.dli_fname;
+                }
+                nmv2DiagLog("supportsFamily(%ld) -> %d caller=%s", (long)fam, sup ? 1 : 0, img);
+                return;
+            }
+            if (cur == key) return;
+        }
+    }
+}
+
 __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     char bargs[1024];
     const bool haveArgs = readKernelBootArgs(bargs, sizeof(bargs));
@@ -6656,10 +7528,18 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     if (fam >= static_cast<NSInteger>(MTLGPUFamilyApple1) &&
         fam <= static_cast<NSInteger>(MTLGPUFamilyApple5) &&
         nmv2IsCallerInAppleMetalOpenGLRenderer(retAddr)) {
+        nmv2DiagLogFamily(fam, retAddr, YES);
+        return YES;
+    }
+    if (fam >= static_cast<NSInteger>(MTLGPUFamilyApple1) &&
+        fam <= static_cast<NSInteger>(MTLGPUFamilyApple7) &&
+        nmv2IsCallerInMpsOrMlFramework(retAddr)) {
+        nmv2DiagLogFamily(fam, retAddr, YES);
         return YES;
     }
     /* macOS 27.3 WindowServer / SkyLight / QuartzCore require Mac1/Mac2 + Common1..3 + Metal3,
      * plus Apple3 strictly for WindowServer (matches UniXNU NativeAdrenoMetalV2 macOS baseline). */
+    BOOL sup = NO;
     switch (gpuFamily) {
     case MTLGPUFamilyCommon1:
     case MTLGPUFamilyCommon2:
@@ -6670,12 +7550,29 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
 #pragma clang diagnostic pop
     case MTLGPUFamilyMac2:
     case MTLGPUFamilyMetal3:
-        return YES;
+        sup = YES;
+        break;
+    case MTLGPUFamilyApple1:
+        sup = (!isBackboarddProcess() && nmv2MacosApple13Enabled() &&
+               !nmv2IsCallerInDesktopNonApple13Framework(retAddr)) ? YES : NO;
+        break;
+    case MTLGPUFamilyApple2:
+        sup = (nmv2IsCallerInFlutterMacOS(retAddr) ||
+               (!isBackboarddProcess() && nmv2MacosApple13Enabled() &&
+                !nmv2IsCallerInDesktopNonApple13Framework(retAddr))) ? YES : NO;
+        break;
     case MTLGPUFamilyApple3:
-        return isBackboarddProcess() ? YES : NO;
+        /* Keep Apple3 strictly WindowServer-only on macOS: iOS/Catalyst frameworks such as
+         * WeatherUI (CLKUIMetalQuadView) interpret Apple3 as iOS extended-range CAMetalLayer
+         * support (BGRA10_XR) and throw CAMetalLayerInvalid on macOS QuartzCore. */
+        sup = isBackboarddProcess() ? YES : NO;
+        break;
     default:
-        return NO;
+        sup = NO;
+        break;
     }
+    nmv2DiagLogFamily(fam, retAddr, sup);
+    return sup;
 #else
     const NSInteger fam = static_cast<NSInteger>(gpuFamily);
     if (fam >= 1003 && fam < 2000) {
@@ -6825,8 +7722,16 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
     if (!_dev || !descriptor) return nil;
     std::string err;
-    auto t = _dev->new_texture(mtlTexDescToNm(descriptor), err);
+    const auto nmTd = mtlTexDescToNm(descriptor);
+    auto t = _dev->new_texture(nmTd, err);
     if (!t) {
+        if (nmv2DiagWatchedApp()) {
+            nmv2DiagLog("newTex FAIL fmt=%lu %lux%lu type=%lu sc=%lu usage=0x%lx sm=%lu afbc=%d err=%s",
+                        (unsigned long)descriptor.pixelFormat, (unsigned long)descriptor.width,
+                        (unsigned long)descriptor.height, (unsigned long)descriptor.textureType,
+                        (unsigned long)descriptor.sampleCount, (unsigned long)descriptor.usage,
+                        (unsigned long)descriptor.storageMode, nmTd.allow_afbc ? 1 : 0, err.c_str());
+        }
         if (gDiagLink.port != 0u) {
             /* W4-3: Deduplicate V2_ERR tex per unique pixelFormat (up to 16 distinct formats)
              * so repeated unsupported-format probes (e.g. PVRTC 160/162/166) cannot starve
@@ -6881,9 +7786,14 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     /* Wave 2.5 V3.3 (T108): Helper to attach CB-scoped IOSurfaceIncrementUseCount hooks for backboardd.
      * Holding IOSurfaceIncrementUseCount on NMV2Texture lifetime permanently exhausts CAImageQueue /
      * BWPixelBufferPool / ScreenshotServicesService rings when QuartzCore caches MTLTextures across frames! */
-    auto makeBackboarddUseHooks = [&](IOSurfaceRef surf, uint32_t surfaceId, std::shared_ptr<void> guard)
+    auto makeBackboarddUseHooks = [&](IOSurfaceRef surf, uint32_t surfaceId, std::shared_ptr<void> guard,
+                                      bool clientWritable = false)
         -> std::shared_ptr<NmMaliTexture::SurfaceUseHooks> {
-        if (!isBackboarddProcess() || !surf) return nullptr;
+        static const bool sDisableClientUseHooks =
+            (getenv("NM_MALI_DISABLE_CLIENT_IOSURF_SYNC") != nullptr &&
+             getenv("NM_MALI_DISABLE_CLIENT_IOSURF_SYNC")[0] == '1');
+        const bool wantUseHooks = isBackboarddProcess() || (clientWritable && !sDisableClientUseHooks);
+        if (!wantUseHooks || !surf) return nullptr;
         auto hooks = std::make_shared<NmMaliTexture::SurfaceUseHooks>();
         hooks->dedup_key = surfaceId ? static_cast<uint64_t>(surfaceId) : reinterpret_cast<uint64_t>(surf);
         hooks->owner_guard = guard;
@@ -7118,7 +8028,8 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
         }
     }
 
-    if (auto hooks = makeBackboarddUseHooks(iosurface, sid, surfGuard)) {
+    const bool clientWritableSurf = td.render_target || td.shader_write;
+    if (auto hooks = makeBackboarddUseHooks(iosurface, sid, surfGuard, clientWritableSurf)) {
         t->set_surface_use_hooks(std::move(hooks));
     }
     NMV2Texture *obj = [[NMV2Texture alloc] init];
@@ -8216,6 +9127,8 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
     const uint64_t pt0 = nmv2NowUs();
     NmMaliCompileOptions copts{};
     copts.tier2_argbuf = true;
+    copts.virtual_simdgroup_32 = nmv2IsCallerInMpsOrMlFramework(__builtin_return_address(0));
+    copts.use_valhall_mmul = true;
     std::string err;
     auto pso = _dev->new_compute_pipeline(((NMV2Function *)computeFunction)->_impl, copts, err);
     gProfPsoUs.fetch_add(nmv2NowUs() - pt0, std::memory_order_relaxed);
@@ -8229,6 +9142,10 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
         }
     }
     if (!pso) {
+        if (nmv2DiagWatchedApp()) {
+            const char *fnName = [((NMV2Function *)computeFunction) name].UTF8String ?: "?";
+            nmv2DiagLog("CPSO FAIL fn=%s err=%s", fnName, err.c_str());
+        }
         if (gDiagLink.port != 0u) {
             static std::atomic<uint32_t> sCpsoErr{0u};
             if (sCpsoErr.fetch_add(1u) < 6u) {
@@ -8284,11 +9201,17 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
     collectLinkedFunctions(descriptor.linkedFunctions, linkedFns);
     NmMaliCompileOptions copts{};
     copts.tier2_argbuf = true;
+    copts.virtual_simdgroup_32 = nmv2IsCallerInMpsOrMlFramework(__builtin_return_address(0));
+    copts.use_valhall_mmul = true;
     std::string err;
     auto pso = _dev->new_compute_pipeline(((NMV2Function *)descriptor.computeFunction)->_impl,
                                           linkedFns, copts, err);
     gProfPsoUs.fetch_add(nmv2NowUs() - pt0, std::memory_order_relaxed);
     if (!pso) {
+        if (nmv2DiagWatchedApp()) {
+            const char *fnName = [((NMV2Function *)descriptor.computeFunction) name].UTF8String ?: "?";
+            nmv2DiagLog("CPSO_DESC FAIL fn=%s err=%s", fnName, err.c_str());
+        }
         if (gDiagLink.port != 0u) {
             static std::atomic<uint32_t> sCpsoDErr{0u};
             if (sCpsoDErr.fetch_add(1u) < 6u) {
@@ -8453,6 +9376,16 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
         }
     }
     if (!pso) {
+        if (nmv2DiagWatchedApp()) {
+            const char *vsName = [((NMV2Function *)descriptor.vertexFunction) name].UTF8String ?: "?";
+            const char *fsName = descriptor.fragmentFunction
+                ? ([((NMV2Function *)descriptor.fragmentFunction) name].UTF8String ?: "?")
+                : "-";
+            nmv2DiagLog("RPSO FAIL vs=%s fs=%s c=%u d=%u s=%u sc=%lu err=%s",
+                        vsName, fsName, rpd.color_count,
+                        (unsigned)rpd.depth_format, (unsigned)rpd.stencil_format,
+                        (unsigned long)descriptor.rasterSampleCount, err.c_str());
+        }
         if (error) *error = nmv2Error(err);
         return nil;
     }
@@ -8461,6 +9394,38 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
     obj->_impl = std::move(pso);
     obj->_vertexFunction = (NMV2Function *)descriptor.vertexFunction;
     obj->_fragmentFunction = descriptor.fragmentFunction ? (NMV2Function *)descriptor.fragmentFunction : nil;
+    if (nmv2IsWeatherProcess() && obj->_fragmentFunction) {
+        const char *fsn = ([obj->_fragmentFunction name].UTF8String) ?: "";
+        if (strstr(fsn, "particle") || strstr(fsn, "shader_227")) {
+            static std::atomic<uint32_t> sWRpso{0u};
+            if (sWRpso.fetch_add(1u) < 16u) {
+                const char *vsn = obj->_vertexFunction ? ([obj->_vertexFunction name].UTF8String ?: "?") : "-";
+                std::string fcs;
+                if (obj->_fragmentFunction->_impl) {
+                    for (const auto &kv : obj->_fragmentFunction->_impl->func_constants) {
+                        char tb[24];
+                        uint32_t v = 0;
+                        memcpy(&v, kv.second.data, std::min<size_t>(4u, kv.second.size));
+                        snprintf(tb, sizeof(tb), "%u=%u,", kv.first, v);
+                        fcs += tb;
+                    }
+                    for (const auto &nfc : obj->_fragmentFunction->_impl->named_func_constants) {
+                        char tb[48];
+                        uint32_t v = 0;
+                        memcpy(&v, nfc.binding.data, std::min<size_t>(4u, nfc.binding.size));
+                        snprintf(tb, sizeof(tb), "%.20s=%u,", nfc.name.c_str(), v);
+                        fcs += tb;
+                    }
+                }
+                const auto &cb0 = rpd.color_blends[0];
+                nmv2DiagLog("W_RPSO vs=%.24s fs=%.24s c0f=%u bl=%d(%u,%u,%u,%u) m=0x%x fcs=[%.180s]",
+                            vsn, fsn, (unsigned)rpd.color_formats[0], cb0.blend_enable ? 1 : 0,
+                            (unsigned)cb0.rgb_src_factor, (unsigned)cb0.rgb_dst_factor,
+                            (unsigned)cb0.alpha_src_factor, (unsigned)cb0.alpha_dst_factor,
+                            (unsigned)cb0.color_write_mask, fcs.c_str());
+            }
+        }
+    }
     if (error) *error = nil;
     return obj;
 }

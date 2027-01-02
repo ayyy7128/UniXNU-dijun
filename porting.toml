@@ -152,7 +152,7 @@ status = "device-verified"
 components = []
 paths = ["drivers/XringMaliCsf/**", "drivers/NativeMaliMetal/**", "drivers/JinghuVdec/**", "patches/upstream/NativeMaliMetal-jinghu-macos27.patch", "tools/build_dijun_mali_metal_bundle.py"]
 inputs = ["Immortalis-G925 MC16 (Mali CSF v13), Mesa Panfrost Valhall compiler, NativeMaliMetalV2, and VC9000D hardware video decoder."]
-configuration = ["xring-mali=1 gpu-addon=1 gpu-bundle-system=1 mali-native-v2=1; TILER_OOM dynamic chunk growth, AFBC 16x16, hardware CSF reset recovery."]
+configuration = ["xring-mali=1 gpu-addon=1 gpu-bundle-system=1 mali-native-v2=1; TILER_OOM dynamic chunk growth, AFBC 16x16, hardware CSF reset recovery; synced UniXNU-jinghu v1.0.9 Stage 2O cross-process IOSurface sync + Stage 2P-r2 unique CSG slot priority + Mali KMD V28."]
 procedure = ["Apply patches/upstream/NativeMaliMetal-jinghu-macos27.patch and run tools/build_dijun_mali_metal_bundle.py."]
 findings = ["Hardware-accelerated WindowServer/desktop/apps and VC9000D video decode run cleanly on Xiaomi 15S Pro."]
 completion = ["Immortalis-G925 MC16 Metal acceleration and VC9000D decode verified on hardware."]
