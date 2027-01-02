@@ -21,6 +21,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_C = REPO_ROOT / "scripts" / "od" / "dijun_login_kb.c"
 SRC_WATCH = REPO_ROOT / "scripts" / "od" / "dijun-login-kb-watch.sh"
 SRC_PLIST = REPO_ROOT / "scripts" / "od" / "org.unixnu.dijun-login-keyboard.plist"
+SRC_DESKTOP_WATCH = REPO_ROOT / "scripts" / "od" / "dijun-desktop-kb-watch.sh"
+SRC_DESKTOP_PLIST = REPO_ROOT / "scripts" / "od" / "org.unixnu.dijun-desktop-keyboard.plist"
 TC_TOOL = REPO_ROOT / "tools" / "update_jinghu_trustcache.py"
 
 
@@ -79,6 +81,8 @@ def main() -> None:
         sftp.put(str(SRC_C), "/tmp/dijun_login_kb/dijun_login_kb.c")
         sftp.put(str(SRC_WATCH), "/tmp/dijun_login_kb/dijun-login-kb-watch.sh")
         sftp.put(str(SRC_PLIST), "/tmp/dijun_login_kb/org.unixnu.dijun-login-keyboard.plist")
+        sftp.put(str(SRC_DESKTOP_WATCH), "/tmp/dijun_login_kb/dijun-desktop-kb-watch.sh")
+        sftp.put(str(SRC_DESKTOP_PLIST), "/tmp/dijun_login_kb/org.unixnu.dijun-desktop-keyboard.plist")
         sftp.close()
 
         build_cmd = r"""
@@ -99,7 +103,10 @@ sudo -S sh -c '
   install -o root -g wheel -m 755 /tmp/dijun_login_kb/dijun-login-kb /Library/PrivilegedHelperTools/dijun-login-kb
   install -o root -g wheel -m 755 /tmp/dijun_login_kb/dijun-login-kb-watch.sh /Library/PrivilegedHelperTools/dijun-login-kb-watch.sh
   install -o root -g wheel -m 644 /tmp/dijun_login_kb/org.unixnu.dijun-login-keyboard.plist /Library/LaunchAgents/org.unixnu.dijun-login-keyboard.plist
+  install -o root -g wheel -m 755 /tmp/dijun_login_kb/dijun-desktop-kb-watch.sh /Library/PrivilegedHelperTools/dijun-desktop-kb-watch.sh
+  install -o root -g wheel -m 644 /tmp/dijun_login_kb/org.unixnu.dijun-desktop-keyboard.plist /Library/LaunchAgents/org.unixnu.dijun-desktop-keyboard.plist
   plutil -lint /Library/LaunchAgents/org.unixnu.dijun-login-keyboard.plist
+  plutil -lint /Library/LaunchAgents/org.unixnu.dijun-desktop-keyboard.plist
 '
 """
         rc, out, err = run(build_cmd, timeout=120)

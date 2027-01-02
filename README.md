@@ -23,7 +23,7 @@
 | **Immortalis-G925 MC16 GPU (`NativeMaliMetalV2`)** | ⚠️ | WindowServer、桌面、Safari、常规应用 120Hz 硬件加速流畅，TILER_OOM 动态 Chunk 扩容、AFBC 16×16、CSF 硬件复位自愈；源码已同步 `UniXNU-jinghu` v1.0.9 **Stage 2O 跨进程 IOSurface 同步（防黑壁纸/闪屏）+ Stage 2P-r2 唯一 CSG 槽位优先级（防登录风暴 `blk=0x5` 死锁）+ Mali KMD V28**（待 Linux/macOS 环境重编 `kernel.macho` 与 `NativeMaliMetalV2.bundle` 打包发布） |
 | **VC9000D 4K 10-bit 硬件视频解码** | ✅ | H.264 / HEVC 8-bit & 10-bit 4K 硬解，空闲自动下电 |
 | **MT6639 Wi-Fi 7 & 蓝牙 (`UART3 4Mbps`)** | ✅ | PCIe1 MT6639 Wi-Fi 7 (`en0 IOBuiltin/IOPrimaryInterface`) + `/dev/cu.BLTH` Type-0 `bluetoothd` |
-| **Synaptics S3910P 多点触控、锁屏虚拟键盘 & 物理按键** | ✅ | SPI 触控原生 HID、屏下指纹圆区 (`(720, 2502)`, `r=195px`) 内核级 FOD 触摸拦截门控、LoginWindow 锁屏自动弹出原生辅助功能虚拟键盘 (`dijun-login-kb`)、SPMI 电源/音量键与硬件 RTC |
+| **Synaptics S3910P 多点触控、锁屏/桌面虚拟键盘 & 物理按键** | ✅ | SPI 触控原生 HID、屏下指纹圆区 (`(720, 2502)`, `r=195px`) 内核级 FOD 触摸拦截门控、LoginWindow 锁屏与 Aqua 桌面自动弹出原生辅助功能虚拟键盘 (`dijun-login-kb` + `dijun-desktop-kb-watch.sh`)、SPMI 电源/音量键与硬件 RTC |
 | **原生 Apple Touch ID（Goodix 超声波屏下指纹）** | ✅ | 完整逆向并实现 Goodix Pacific/Tokyo 超声波 TEE/SPI 协议 + `UsAlgo::updateBase` 空屏基线 + `dijun-biometricd` + `MinimalAppleACM` Policy 1/2 + `DijunFodOverlay.swift` 青/绿光环浮层；实机支持贴膜环境下录入指纹与锁屏解锁 |
 | **双扬声器 Halo DSP & 音频** | ✅ | HiFi5 ADSP + 2× Halo DSP 功放 + `ShengAudio.driver` HAL |
 | **USB-C Host (xHCI) & 快充 / 电池遥测** | ✅ | DWC3 xHCI Host + SC6601A PD / SC8577 电荷泵互锁 + 电量计遥测；USB-C DP Alt-Mode (`DijunDp.cpp`) 默认安全待命 |
@@ -99,7 +99,7 @@ UniXNU-dijun/
 │   └── upstream/                      # 相对上游仓库的完整 diff 补丁
 ├── scripts/
 │   ├── fp/                            # 原生超声波 Touch ID (jinghu_biometricd.m, jinghu_goodix_bridge.c, DijunFodOverlay.swift)
-│   ├── od/                            # OpenDirectory / iconservicesagent / nehelper 自愈守护与 LoginWindow 锁屏虚拟键盘 (dijun_login_kb.c)
+│   ├── od/                            # OpenDirectory / iconservicesagent / nehelper 自愈守护与 LoginWindow/Aqua 锁屏+桌面虚拟键盘 (dijun_login_kb.c, dijun-desktop-kb-watch.sh)
 │   └── status/                        # Xiaomi 15S Pro 硬件助手 (DijunStatus.swift v1.1) 与 OTA 引擎 (dijun_ota_updater.pl)
 └── tools/                             # 交叉构建、打包、UEFI 合成、TrustCache 与 OTA 辅助脚本
 ```
